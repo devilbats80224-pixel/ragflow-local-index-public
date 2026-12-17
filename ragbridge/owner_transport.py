@@ -13,8 +13,11 @@ class Refused(ValueError):
 
 
 class LocalStock:
-    def __init__(self,dataset,port,name,digest,authorization,connect,citation):
-        if not ID.fullmatch(dataset) or not NAME.fullmatch(name) or not SHA.fullmatch(digest) or type(port) is not int or not 1024<=port<=65535:
+    def __init__(self,dataset,port,name,digest,authorization,connect,citation,*,same_container=False):
+        # Unprivileged loopback is normal. Native stock :80 requires an explicit,
+        # separately verified same-container invocation; the flag is not an auth grant.
+        port_allowed=(type(port) is int and (1024<=port<=65535 or port==80 and same_container is True))
+        if not ID.fullmatch(dataset) or not NAME.fullmatch(name) or not SHA.fullmatch(digest) or not port_allowed:
             raise Refused('binding')
         self.dataset_id=dataset
         self.prefix='/api/v1/datasets/'+dataset
