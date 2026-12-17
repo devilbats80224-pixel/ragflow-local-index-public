@@ -19,7 +19,7 @@ jobs:
         shell: bash
         run: |
           git ls-files | LC_ALL=C sort > "$RUNNER_TEMP/actual"
-          printf '%s\n' .github/workflows/verify.yml .gitignore README.md ragbridge/__init__.py ragbridge/append_facade.py ragbridge/dispatch.py ragbridge/generation.py ragbridge/increment.py ragbridge/local_socket.py ragbridge/scope.py ragbridge/service.py ragbridge/supervisor.py ragbridge/writer.py tests/test_bridge.py tests/test_facade.py tests/test_generation.py tests/test_service.py tests/test_supervisor.py tests/test_writer.py | LC_ALL=C sort > "$RUNNER_TEMP/expected"
+          printf '%s\n' .github/workflows/verify.yml .gitignore README.md ragbridge/__init__.py ragbridge/append_facade.py ragbridge/dispatch.py ragbridge/generation.py ragbridge/increment.py ragbridge/local_socket.py ragbridge/owner_transport.py ragbridge/scope.py ragbridge/service.py ragbridge/supervisor.py ragbridge/writer.py tests/test_bridge.py tests/test_facade.py tests/test_generation.py tests/test_owner_transport.py tests/test_service.py tests/test_supervisor.py tests/test_writer.py | LC_ALL=C sort > "$RUNNER_TEMP/expected"
           if ! diff -u "$RUNNER_TEMP/expected" "$RUNNER_TEMP/actual"; then
             echo "::error::Allowlist: expected only review-scoped code and tests; actual tracked paths differ"
             exit 1
