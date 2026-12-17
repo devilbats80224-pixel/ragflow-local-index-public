@@ -56,3 +56,12 @@ lock directory. The lock serializes cooperating writers only: the owner must
 exclude concurrent registry editors for the short CAS transaction. Failed
 native readback restores exact previous bytes, not query availability; an
 observed outside edit is never overwritten. No activation CLI is included.
+
+The boot-reader helper renders a generation-specific owner launchd profile
+without registering or starting it. The staged default does not run at load
+or restart on its own. Even an independently approved start only stages a
+listener: the caller must require a new per-instance challenge, independently
+verified current native citations and wrong-scope rejection, the exact frozen
+generation and current socket identity before using the reader. A stale or
+unverified listener stays unavailable; existing registrations and datasets
+are not changed by this helper.
