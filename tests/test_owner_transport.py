@@ -45,12 +45,17 @@ class Stock:
 
 class GateTests(unittest.TestCase):
  def test_real_journal_recovers_lost_ack_with_http_read_and_no_replay(self):
-  stock=Stock(); native=LocalStock(D,18080,NAME,DIGEST,lambda: {},stock.connect, lambda d,h: d==DOC and h==hashlib.sha256(BODY).hexdigest())
+  stock=Stock()
+  def fresh_client():
+   return LocalStock(D,18080,NAME,DIGEST,lambda: {},stock.connect,lambda d,h: d==DOC and h==DIGEST)
+  native=fresh_client()
   before={'old.md': 'a'*64}; after=before|{'new.md':hashlib.sha256(BODY).hexdigest()}
   with tempfile.TemporaryDirectory() as t:
    root=Path(t).resolve()
    go=lambda:writer.advance(root,before,after,lambda _:BODY,native,dataset=D)['staged'][0]['status']
    self.assertEqual(go(),'hold_upload_uncertain')
+   # Drop all in-memory adapter state. The fake stock server and actual on-disk intent remain.
+   native=fresh_client()
    self.assertEqual(go(),'await_parse')
    stock.state='COMPLETED'
    self.assertEqual(go(),'verified_stage')
@@ -67,3 +72,9 @@ class GateTests(unittest.TestCase):
   stock.getresponse=lambda:Reply(200,b'x'*(1048576+1))
   with self.assertRaises(Refused):native.status(DOC)
   self.assertEqual(len(stock.calls),2)
+
+ def test_reject_proxy_headers_before_any_request(self):
+  stock=Stock()
+  native=LocalStock(D,18080,NAME,DIGEST,lambda:{'Proxy-Authorization':'synthetic'},stock.connect,lambda *_:False)
+  with self.assertRaises(Refused):native.status(DOC)
+  self.assertEqual(stock.calls,[])
