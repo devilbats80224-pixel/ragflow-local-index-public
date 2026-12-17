@@ -34,12 +34,13 @@ class Stock:
    raise TimeoutError('the synthetic native server saved upload, but reply was lost')
   if method=='GET' and path==prefix+'/documents/'+DOC:
    self.reply=Reply(200,BODY); return
-  if method=='GET' and path==prefix+'/documents?page_size=100':
+  if method=='GET' and path==prefix+'/documents?page=1&page_size=100':
    data=[] if self.name is None else [{'name':self.name,'id':DOC,'ingestion_status':self.state,'chunk_count':int(self.state=='COMPLETED')}]
   elif (method,path)==('POST',prefix+'/chunks'):
    assert json.loads(body)=={'document_ids':[DOC]}
    self.state='RUNNING';data=[]
   else: raise RuntimeError('bad fixture path')
+  if method=='GET': data={'total':len(data),'docs':data,'has_active_tasks':False}
   self.reply=Reply(200,json.dumps({'code':0,'data':data}).encode())
  def getresponse(self):return self.reply
 
@@ -78,3 +79,37 @@ class GateTests(unittest.TestCase):
   native=LocalStock(D,18080,NAME,DIGEST,lambda:{'Proxy-Authorization':'synthetic'},stock.connect,lambda *_:False)
   with self.assertRaises(Refused):native.status(DOC)
   self.assertEqual(stock.calls,[])
+
+ def test_later_page_exact_match_not_mistaken_for_absence(self):
+  class Paged(Stock):
+   def request(self,method,path,body=None,headers=None):
+    self.calls.append((method,path))
+    assert method=='GET'
+    if 'page=1&' in path:
+     rows=[{'id':f'{i:032x}','name':f'synthetic-{i}'} for i in range(100)]
+    elif 'page=2&' in path: rows=[{'id':DOC,'name':NAME}]
+    else: raise AssertionError()
+    self.reply=Reply(200,json.dumps({'code':0,'data':{'total':101,'docs':rows}}).encode())
+  stock=Paged();native=LocalStock(D,18080,NAME,DIGEST,lambda:{},stock.connect,lambda *_:False)
+  self.assertEqual(native.find_exact(NAME),[DOC])
+  self.assertEqual([method for method,_ in stock.calls],['GET','GET'])
+ def test_incomplete_unknown_total_and_bound_refuse_before_writes(self):
+  for response in ({'docs':[]},{'docs':[],'total':401},{'docs':[],'total':1},{'docs':[],'total':False},[]):
+   class Bounded(Stock):
+    def request(self,method,path,body=None,headers=None):
+     self.calls.append((method,path));self.reply=Reply(200,json.dumps({'code':0,'data':response}).encode())
+   stock=Bounded();native=LocalStock(D,18080,NAME,DIGEST,lambda:{},stock.connect,lambda *_:False)
+   with tempfile.TemporaryDirectory() as t:
+    before={'old.md':'a'*64};after=before|{'new.md':DIGEST}
+    r=writer.advance(Path(t).resolve(),before,after,lambda _:BODY,native,dataset=D)
+    self.assertEqual(r['staged'][0]['status'],'hold_native_or_journal')
+   self.assertEqual([method for method,_ in stock.calls],['GET'])
+ def test_existing_22_current_documents_are_compatible(self):
+  class Existing(Stock):
+   def request(self,method,path,body=None,headers=None):
+    self.calls.append((method,path))
+    rows=[{'id':f'{i:032x}','name':f'synthetic-{i}'} for i in range(22)]
+    self.reply=Reply(200,json.dumps({'code':0,'data':{'total':22,'docs':rows}}).encode())
+  stock=Existing();native=LocalStock(D,18080,NAME,DIGEST,lambda:{},stock.connect,lambda *_:False)
+  self.assertEqual(native.find_exact(NAME),[])
+  self.assertEqual([method for method,_ in stock.calls],['GET','GET'])

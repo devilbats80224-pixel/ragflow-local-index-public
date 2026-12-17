@@ -43,21 +43,46 @@ class LocalStock:
         return packet['data']
 
     def _read(self,path):
-        listing=self.prefix+'/documents?page_size=100'
+        listing=re.escape(self.prefix)+r'/documents\?page=[1-4]&page_size=100'
         original=self.prefix+'/documents/'
-        if path!=listing and not (path.startswith(original) and ID.fullmatch(path[len(original):])):
+        if not re.fullmatch(listing,path) and not (path.startswith(original) and ID.fullmatch(path[len(original):])):
             raise Refused('GET scope')
         return self._request('GET',path)
 
+    def _snapshot(self):
+        rows=[]
+        seen=set()
+        total=None
+        for page in range(1,5):
+            data=self._json(self._read(f'{self.prefix}/documents?page={page}&page_size=100'))
+            if type(data) is not dict or type(data.get('total')) is not int or not 0<=data['total']<=400:
+                raise Refused('listing total cap')
+            if total is None:total=data['total']
+            items=data.get('docs')
+            if data['total']!=total or type(items) is not list or len(items)!=min(100,total-len(rows)):
+                raise Refused('incomplete listing')
+            for item in items:
+                if type(item) is not dict or type(item.get('id')) is not str or not ID.fullmatch(item['id']) or item['id'] in seen or type(item.get('name')) is not str:
+                    raise Refused('listing document identity')
+                seen.add(item['id'])
+                rows.append(item)
+            if len(rows)==total:return rows
+        raise Refused('incomplete listing cap')
+
     def _rows(self):
-        rows=self._json(self._read(self.prefix+'/documents?page_size=100'))
-        if type(rows) is dict:rows=rows.get('docs')
-        if type(rows) is not list or len(rows)>100:raise Refused('listing')
-        return [r for r in rows if type(r) is dict and r.get('name')==self.name]
+        return [r for r in self._snapshot() if r['name']==self.name]
 
     def find_exact(self,name):
         if name!=self.name:raise Refused('exact name')
-        return [row['id'] for row in self._rows()]
+        rows=self._snapshot()
+        matches=[row['id'] for row in rows if row['name']==name]
+        if matches:return matches
+        # Until a second bounded census confirms the same complete ID/name set,
+        # an empty result is uncertainty, not permission to append.
+        seal=lambda records:{(row['id'],row['name']) for row in records}
+        if seal(self._snapshot())!=seal(rows):
+            raise Refused('listing changed before absence proof')
+        return []
 
     def upload(self,name,raw):
         if name!=self.name or type(raw) is not bytes or not 1<=len(raw)<=LIMIT or hashlib.sha256(raw).hexdigest()!=self.digest:
