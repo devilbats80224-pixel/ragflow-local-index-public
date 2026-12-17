@@ -191,3 +191,16 @@ class GateTests(unittest.TestCase):
     self.assertEqual(go(),'hold_native_or_journal')
     self.assertEqual(calls,[])
     self.assertEqual([verb for verb,_ in stock.calls if verb!='GET'],['POST','POST'])
+
+ def test_native_stock_port_80_requires_explicit_same_container_mode(self):
+  calls=[]
+  def connect(host,port,timeout):
+   calls.append((host,port,timeout))
+   raise OSError('no live socket in this synthetic test')
+  with self.assertRaises(Refused):
+   LocalStock(D,80,NAME,DIGEST,lambda:{},connect,lambda *_:False)
+  with self.assertRaises(Refused):
+   LocalStock(D,81,NAME,DIGEST,lambda:{},connect,lambda *_:False,same_container=True)
+  app=LocalStock(D,80,NAME,DIGEST,lambda:{},connect,lambda *_:False,same_container=True)
+  with self.assertRaises(OSError):app.find_exact(NAME)
+  self.assertEqual(calls,[('127.0.0.1',80,10)])
