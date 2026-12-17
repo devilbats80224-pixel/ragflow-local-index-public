@@ -1,0 +1,41 @@
+name: Verify local bridge
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  synthetic-regression:
+    name: Synthetic regression / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify repository contains only reviewed code and synthetic tests
+        shell: bash
+        run: |
+          git ls-files | LC_ALL=C sort > "$RUNNER_TEMP/actual"
+          printf '%s\n' .github/workflows/verify.yml .gitignore README.md ragbridge/__init__.py ragbridge/dispatch.py ragbridge/increment.py ragbridge/local_socket.py ragbridge/scope.py tests/test_bridge.py | LC_ALL=C sort > "$RUNNER_TEMP/expected"
+          if ! diff -u "$RUNNER_TEMP/expected" "$RUNNER_TEMP/actual"; then
+            echo "::error::Allowlist: expected only review-scoped code and tests; actual tracked paths differ"
+            exit 1
+          fi
+      - name: Run synthetic regression
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! python3 -B -m unittest discover -s tests -v 2>&1 | tee "$RUNNER_TEMP/tests.log"; then
+            {
+              echo '### Synthetic bridge regression failed'
+              echo 'Expected: every synthetic route, socket and incremental case passes.'
+              echo 'Actual and first failing case:'
+              echo '\x60\x60\x60'
+              sed -n '/^===/,$p' "$RUNNER_TEMP/tests.log" | head -32
+              echo '\x60\x60\x60'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi

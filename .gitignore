@@ -1,0 +1,10 @@
+*
+!/.gitignore
+!/README.md
+!/.github/
+!/.github/workflows/
+!/.github/workflows/verify.yml
+!/ragbridge/
+!/ragbridge/*.py
+!/tests/
+!/tests/test_bridge.py

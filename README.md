@@ -1,3 +1,7 @@
 # Local index bridge
 
-Code-only repository.
+Code-only, first review stage. Contains a scoped request planner, a local Unix-socket framing contract, explicit route dispatch and an append-only incremental planner. Python 3.11+ standard library only.
+
+Run the synthetic suite: `python3 -B -m unittest discover -s tests -v`.
+
+This repository contains neither an index nor an installer. It cannot start, replace or register the production reader. There are no deployment secrets, source documents, live requests or evidence exports here. Integration of the local runtime and its activation and rollback checks are separate from this component review. No GitHub Deployment target is configured; the intended application target is the existing owner-local reader on the Mac, not GitHub hosting.
