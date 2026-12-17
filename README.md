@@ -1,6 +1,6 @@
 # Local index bridge
 
-Code-only, first review stage. Contains a scoped request planner, a local Unix-socket framing contract, explicit route dispatch and an append-only incremental planner. Python 3.11+ standard library only.
+Code-only, first review stage. Contains a scoped request planner, an owner-local Unix-socket listener, explicit route dispatch and an append-only incremental planner. Python 3.11+ standard library only.
 
 Run the synthetic suite: `python3 -B -m unittest discover -s tests -v`.
 

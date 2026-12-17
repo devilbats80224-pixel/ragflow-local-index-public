@@ -8,3 +8,4 @@
 !/ragbridge/*.py
 !/tests/
 !/tests/test_bridge.py
+!/tests/test_service.py
