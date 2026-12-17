@@ -13,3 +13,4 @@
 !/tests/test_supervisor.py
 !/tests/test_generation.py
 !/tests/test_facade.py
+!/tests/test_owner_transport.py
