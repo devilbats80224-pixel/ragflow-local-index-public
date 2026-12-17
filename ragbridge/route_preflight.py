@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import time
 
 from . import local_socket, supervisor
 
@@ -65,30 +66,80 @@ def prepare(control, candidate, old_receipt, new_receipt):
     Existing native readback must establish exact citations; this tool only
     binds that evidence to the immutable inputs and live filesystem identities.
     """
+    return _plan(control, candidate, old_receipt, new_receipt)
+
+
+def prepare_degraded_recovery(control, candidate, old_refusal, old_history, new_receipt, launcher, manifest):
+    """Source-drift refusal is evidence of known unavailability, not a healthy read."""
+    return _plan(control, candidate, old_refusal, new_receipt, recovery=(old_history, launcher, manifest))
+
+
+def _verified_bytes(pair):
+    path, expected = pair
+    if not _hash(expected) or supervisor._sha(supervisor._file(path, cap=1_048_576)) != expected:
+        _deny('preserved incumbent artifact digest mismatch')
+
+
+def _plan(control, candidate, old_receipt, new_receipt, *, recovery=None):
     previous = _binding(_pinned(control))
     target = _binding(_pinned(candidate))
     a, b = _identity(previous), _identity(target)
     if (previous['dataset'] == target['dataset'] or previous['generation'] == target['generation'] or
             previous['socket'] == target['socket'] or a == b):
         _deny('shadow reader must be independent')
-    _proof(_pinned(old_receipt), previous, a)
+    old = _pinned(old_receipt)
+    extra = {}
+    if recovery is None:
+        _proof(old, previous, a)
+    else:
+        history, launcher, manifest = recovery
+        _verified_bytes(launcher)
+        _verified_bytes(manifest)
+        archive = _pinned(history)
+        archive_inode = archive.get('socket_identity')
+        if (archive.get('evidence') != 'historical_owner_local_native_readback' or
+                type(archive_inode) is not list or len(archive_inode) != 2 or
+                any(type(i) is not int or i <= 0 for i in archive_inode)):
+            _deny('historical proof must be explicitly archived')
+        _proof(dict(archive, evidence='owner_local_native_readback'), previous, archive_inode)
+        keys = {'evidence','reason','binding','socket_identity','launcher_sha256','manifest_sha256',
+                'historical_receipt_sha256','observed_unix'}
+        observed = old.get('observed_unix')
+        if (set(old) != keys or old['evidence'] != 'current_owner_local_native_refusal' or
+                old['reason'] != 'source_drift' or old['binding'] != previous or old['socket_identity'] != a or
+                any(type(i) is not int for i in old['socket_identity']) or
+                type(observed) is not int or not 0 <= time.time() - observed <= 900 or
+                old['launcher_sha256'] != launcher[1] or old['manifest_sha256'] != manifest[1] or
+                old['historical_receipt_sha256'] != history[1]):
+            _deny('current native refusal and untouched incumbent pins required')
+        extra = {'rollback_availability':'SOURCE_DRIFT_REFUSAL_NOT_AVAILABLE',
+                 'archived_old_receipt_sha256':history[1], 'preserved_launcher_sha256':launcher[1],
+                 'preserved_manifest_sha256':manifest[1]}
     _proof(_pinned(new_receipt), target, b)
     if (_pinned(control) != previous or _pinned(candidate) != target or
             _identity(previous) != a or _identity(target) != b):
         _deny('route identity changed during preflight')
-    return {'result':'PREFLIGHT_ONLY_NOT_SWITCHED', 'expected_control_sha256':control[1],
-            'rollback_control_sha256':control[1], 'candidate':target,
+    return {'result':'PREFLIGHT_ONLY_NOT_SWITCHED' if recovery is None else
+                     'RECOVERY_PREFLIGHT_ONLY_NOT_SWITCHED',
+            'expected_control_sha256':control[1], 'rollback_control_sha256':control[1], 'candidate':target,
             'candidate_binding_sha256':candidate[1], 'old_receipt_sha256':old_receipt[1],
-            'new_receipt_sha256':new_receipt[1]}
+            'new_receipt_sha256':new_receipt[1], **extra}
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('control', 'candidate', 'old-receipt', 'new-receipt'):
         parser.add_argument('--'+name, nargs=2, required=True, metavar=('OWNER_FILE','INDEPENDENT_SHA256'))
+    for name in ('archive-old', 'preserved-launcher', 'preserved-manifest'):
+        parser.add_argument('--'+name, nargs=2, metavar=('OWNER_FILE','INDEPENDENT_SHA256'))
     args = parser.parse_args(argv)
+    recovery=(args.archive_old,args.preserved_launcher,args.preserved_manifest)
+    if any(recovery) and not all(recovery):
+        parser.error('explicit recovery requires archive, preserved launcher and preserved manifest')
     try:
-        plan = prepare(args.control,args.candidate,args.old_receipt,args.new_receipt)
+        ordinary=(args.control,args.candidate,args.old_receipt,args.new_receipt)
+        plan = (prepare_degraded_recovery(*ordinary[:3],recovery[0],ordinary[3],*recovery[1:])
+                if all(recovery) else prepare(*ordinary))
     except (OSError, ValueError) as error:
         parser.exit(2, 'Preflight refused: '+(str(error) if isinstance(error, supervisor.Stop) else
                                               'unsafe or unreadable local path')+'\n')

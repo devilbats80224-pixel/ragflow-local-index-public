@@ -43,15 +43,30 @@ def promote(control, candidate, old_receipt, new_receipt, *, approve, validate_a
 
     No CLI arm is installed. No service or authority is provisioned here.
     """
+    return _transition(control, lambda: route_preflight.prepare(control, candidate, old_receipt, new_receipt),
+                       approve, validate_active, "PREFLIGHT_ONLY_NOT_SWITCHED")
+
+
+def recover_degraded(control, candidate, old_refusal, old_history, new_receipt, launcher, manifest, *,
+                     approve_recovery, validate_active):
+    """Deliberate recovery to a separately verified reader; rollback is known degraded."""
+    return _transition(control, lambda: route_preflight.prepare_degraded_recovery(
+        control, candidate, old_refusal, old_history, new_receipt, launcher, manifest),
+        approve_recovery, validate_active, "RECOVERY_PREFLIGHT_ONLY_NOT_SWITCHED")
+
+
+def _transition(control, preflight, approve, validate_active, expected_result):
     pointer = Path(control[0])
     with writer.gate(pointer.parent):
         before = supervisor._file(pointer)
         if supervisor._sha(before) != control[1]:
             raise supervisor.Stop('selector changed before promotion')
-        plan = route_preflight.prepare(control, candidate, old_receipt, new_receipt)
+        plan = preflight()
+        if plan.get("result") != expected_result:
+            raise supervisor.Stop("wrong transition purpose")
         if approve(dict(plan, candidate=dict(plan['candidate']))) is not True:
             raise supervisor.Stop('separate owner authorization required')
-        if (route_preflight.prepare(control, candidate, old_receipt, new_receipt) != plan or
+        if (preflight() != plan or
                 supervisor._file(pointer) != before):
             raise supervisor.Stop('selector or preflight changed after approval')
         after = _bytes(plan['candidate'])
