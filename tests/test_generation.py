@@ -1,0 +1,47 @@
+import unittest
+from ragbridge.generation import verify, Hold
+def mark(c,n):return c*n
+class TestGeneration(unittest.TestCase):
+ def setUp(self):
+  key='source.md'
+  self.old={key:{'document':mark('a',32),'digest':mark('b',64)}}
+  self.target={key:{'document':mark('c',32),'digest':mark('d',64)}}
+  self.source={key:mark('d',64)}
+  self.observed={mark('a',32):mark('b',64),mark('c',32):mark('d',64)}
+ def test_changed_source_uses_new_id_and_preserves_old(self):
+  self.assertEqual(len(verify(self.old,self.target,self.source,self.observed)),64)
+ def test_no_delta_no_activation(self):
+  with self.assertRaises(Hold):verify(self.old,self.old,{'source.md':mark('b',64)},self.observed)
+ def test_missing_or_overwritten_old_is_refused(self):
+  for ids in ({mark('c',32):mark('d',64)},self.observed|{mark('a',32):mark('d',64)}):
+   with self.assertRaises(Hold):verify(self.old,self.target,self.source,ids)
+ def test_staged_source_and_exact_native_bytes_must_match(self):
+  with self.assertRaises(Hold):verify(self.old,self.target,{'source.md':mark('e',64)},self.observed)
+ def test_no_pruning_or_wildcard_membership(self):
+  with self.assertRaises(Hold):verify(self.old,{}, {},self.observed)
+  with self.assertRaises(Hold):verify(self.old,self.target,self.source,self.observed|{mark('e',32):mark('f',64)})
+
+ def test_validated_additive_generation_feeds_exact_atomic_switch_and_backout(self):
+  import hashlib,json,tempfile
+  from pathlib import Path
+  from ragbridge import supervisor
+  generation=verify(self.old,self.target,self.source,self.observed)
+  with tempfile.TemporaryDirectory() as folder:
+   root=Path(folder).resolve()
+   pointer=root/'active.json'; original=b'{"mode":"held"}\n'
+   pointer.write_bytes(original);pointer.chmod(0o600)
+   b={'dataset':'d'*32,'release_sha256':'e'*64,'source_sha256':generation,'reader_sha256':'1'*64,'writer_sha256':'2'*64}
+   c={'target_dataset':b['dataset'],'evidence':'real_private_source','release_sha256':b['release_sha256'],'source_sha256':generation}
+   reader=c|{'reader_sha256':b['reader_sha256'],'exact_citations':2}
+   writer=c|{'writer_sha256':b['writer_sha256'],'prior_unchanged':True,'legacy_writer_isolated':True,'writer_can_delete':False,'exact_citation':True,'first_uploads':1,'repeat_uploads':0}
+   def pinned(name,payload):
+    path=root/name
+    raw=json.dumps(payload).encode();path.write_bytes(raw);path.chmod(0o600)
+    return path,hashlib.sha256(raw).hexdigest()
+   proof=supervisor.load_proofs(b,*pinned('reader',reader),*pinned('writer',writer))
+   pin=hashlib.sha256(original).hexdigest()
+   def validate():
+    return json.loads(pointer.read_bytes())['source_sha256']==generation
+   self.assertFalse(supervisor.switch(root,pin,proof,lambda: False))
+   self.assertEqual(pointer.read_bytes(),original)
+   self.assertTrue(supervisor.switch(root,pin,proof,validate))
