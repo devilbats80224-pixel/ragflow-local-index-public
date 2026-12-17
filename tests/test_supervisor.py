@@ -54,7 +54,7 @@ class SupervisorTests(unittest.TestCase):
         with self.assertRaises(supervisor.Stop):
             supervisor.load_candidate(link, self.release_pin)
         with self.assertRaises(supervisor.Stop):
-            supervisor.verify(self.binding, READ, WRITE | {'evidence': 'synthetic_canary'})
+            supervisor._verify(self.binding, READ, WRITE | {'evidence': 'synthetic_canary'})
 
     def test_wrong_sha_source_reader_and_legacy_not_isolated_fail_closed(self):
         for read, write in [
@@ -66,7 +66,7 @@ class SupervisorTests(unittest.TestCase):
             (READ, WRITE | {'repeat_uploads': False}),
         ]:
             with self.subTest(), self.assertRaises(supervisor.Stop):
-                supervisor.verify(self.binding, read, write)
+                supervisor._verify(self.binding, read, write)
 
     def test_receipts_need_independent_local_byte_pins(self):
         reader=self.home/'read.json'
@@ -85,7 +85,7 @@ class SupervisorTests(unittest.TestCase):
         old = b'{"mode":"held"}\n'
         pointer.write_bytes(old)
         pointer.chmod(0o600)
-        grant = supervisor.verify(self.binding, READ, WRITE)
+        grant = supervisor._verify(self.binding, READ, WRITE)
         with self.assertRaises(supervisor.Stop):
             supervisor.switch(self.home, 'f' * 64, grant, lambda: True)
         self.assertEqual(pointer.read_bytes(), old)
@@ -93,6 +93,17 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(pointer.read_bytes(), old)
         self.assertTrue(supervisor.switch(self.home, sha(old), grant, lambda: True))
         self.assertEqual(json.loads(pointer.read_bytes())['mode'], 'approved-new')
+
+    def test_unexpected_probe_failure_also_rolls_back(self):
+        pointer=self.home/'active.json'
+        old=b'{"mode":"held"}\n'
+        pointer.write_bytes(old)
+        pointer.chmod(0o600)
+        owner_proof=supervisor._verify(self.binding,READ,WRITE)
+        def broken_probe():
+            raise TypeError('synthetic reader contract break')
+        self.assertFalse(supervisor.switch(self.home,sha(old),owner_proof,broken_probe))
+        self.assertEqual(pointer.read_bytes(),old)
 
     def test_configuration_only_plan_never_enables_launch_or_secret_arguments(self):
         binary = self.home / 'reviewed_reader'

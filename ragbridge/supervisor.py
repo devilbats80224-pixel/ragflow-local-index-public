@@ -79,7 +79,7 @@ class _Verified:
     source: str
 
 
-def verify(candidate, read_receipt, write_receipt):
+def _verify(candidate, read_receipt, write_receipt):
     """Require exact real-target proofs. Callers own receipt provenance and must verify it."""
     common={'target_dataset':candidate['dataset'],'evidence':'real_private_source',
             'release_sha256':candidate['release_sha256'],'source_sha256':candidate['source_sha256']}
@@ -106,7 +106,7 @@ def load_proofs(candidate, reader_path, reader_sha, writer_path, writer_sha):
     write_raw=_file(writer_path)
     if _sha(read_raw)!=reader_sha or _sha(write_raw)!=writer_sha:
         raise Stop('separately pinned receipt byte digest mismatch')
-    return verify(candidate,_payload(read_raw),_payload(write_raw))
+    return _verify(candidate,_payload(read_raw),_payload(write_raw))
 
 
 def _write(path, raw):
@@ -146,20 +146,23 @@ def switch(directory, expected_previous, verification, post_probe):
         new=json.dumps({'mode':'approved-new','dataset':verification.dataset,
                         'release_sha256':verification.release,'source_sha256':verification.source},
                        sort_keys=True,separators=(',',':')).encode()
+        interrupted=None
         try:
             _write(path,new)
             if _file(path)==new and post_probe() is True and _file(path)==new:
                 return True
-        except (OSError,ValueError,RuntimeError,TimeoutError):
-            pass
+        except BaseException as problem:
+            if not isinstance(problem,Exception):
+                interrupted=problem
         current=_file(path)
-        if current==old:
-            return False
-        if current!=new:
-            raise Stop('selector changed after write; not overwriting')
-        _write(path,old)
-        if _file(path)!=old:
-            raise Stop('rollback readback mismatch')
+        if current!=old:
+            if current!=new:
+                raise Stop('selector changed after write; not overwriting')
+            _write(path,old)
+            if _file(path)!=old:
+                raise Stop('rollback readback mismatch')
+        if interrupted is not None:
+            raise interrupted
         return False
 
 
