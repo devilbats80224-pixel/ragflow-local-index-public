@@ -28,3 +28,19 @@ The promotion library requires an independently approved plan and native post-sw
 validation callback; failed validation restores exact old bytes under the same
 controller lock unless an out-of-band writer changed the pointer. No activation CLI
 or existing MCP registration change is included.
+
+#### Explicit recovery when the incumbent refuses source drift
+
+The existing healthy promotion still requires two healthy live-read receipts.
+For deliberate recovery only, also supply `--archive-old`,
+`--preserved-launcher`, and `--preserved-manifest` (file and independently
+verified SHA-256 per argument). In this mode `--old-receipt` must attest a current
+native `source_drift` refusal on the still-owned exact incumbent socket and
+pin the preserved files and historic accepted receipt. A generic transport
+error or an archival pass cannot establish this specific current refusal.
+The candidate still needs both exact native citations and scope refusal.
+The output explicitly says the rollback route is unavailable because of
+source drift. For an authorized controller `recover_degraded` is separate
+from normal promotion, with its own affirmative approval callback and a live
+post-switch validation callback. Failure restores the exact previous selector
+bytes, not a claim of restored query service. It never automatically falls back.
