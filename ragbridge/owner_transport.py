@@ -102,7 +102,9 @@ class LocalStock:
         rows=self._rows()
         if len(rows)!=1 or rows[0]['id']!=doc:raise Refused('status scope')
         row=rows[0]; state=row['ingestion_status']
-        if state=='COMPLETED' and not row.get('chunk_count'):raise Refused('missing chunks')
+        count=row.get('chunk_count')
+        if state=='COMPLETED' and (type(count) is not int or count<=0):
+            raise Refused('invalid positive chunk count')
         return state
 
     def start_parse(self,doc):

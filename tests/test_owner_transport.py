@@ -167,3 +167,27 @@ class GateTests(unittest.TestCase):
     self.assertEqual((api.uploads,api.parses),(1,1))
     with self.assertRaises(Refused):native._read('/api/v1/datasets/'+'e'*32+'/documents?page=1&page_size=100')
    finally:api.shutdown();t.join(2)
+
+ def test_completed_requires_strict_positive_chunk_count_before_citation(self):
+  class Complete(Stock):
+   def getresponse(self):
+    r=super().getresponse()
+    if self.state=='COMPLETED' and self.calls[-1][1].endswith('page_size=100'):
+     decoded=json.loads(r.body)
+     decoded['data']['docs'][0]['chunk_count']=self.bad_count
+     return Reply(200,json.dumps(decoded).encode())
+    return r
+  for bad in (True,'1',-1,0,2.5,None):
+   with self.subTest(count=bad), tempfile.TemporaryDirectory() as folder:
+    calls=[]
+    stock=Complete(); stock.bad_count=bad
+    native=LocalStock(D,18080,NAME,DIGEST,lambda:{},stock.connect,lambda *_:calls.append('citation') or True)
+    root=Path(folder).resolve()
+    old={'old.md':'a'*64};new=old|{'new.md':DIGEST}
+    go=lambda:writer.advance(root,old,new,lambda _:BODY,native,dataset=D)['staged'][0]['status']
+    self.assertEqual(go(),'hold_upload_uncertain')
+    self.assertEqual(go(),'await_parse')
+    stock.state='COMPLETED'
+    self.assertEqual(go(),'hold_native_or_journal')
+    self.assertEqual(calls,[])
+    self.assertEqual([verb for verb,_ in stock.calls if verb!='GET'],['POST','POST'])
