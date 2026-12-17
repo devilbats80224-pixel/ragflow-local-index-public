@@ -10,3 +10,4 @@
 !/tests/test_bridge.py
 !/tests/test_service.py
 !/tests/test_writer.py
+!/tests/test_supervisor.py
