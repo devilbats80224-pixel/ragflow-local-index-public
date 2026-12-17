@@ -44,3 +44,15 @@ source drift. For an authorized controller `recover_degraded` is separate
 from normal promotion, with its own affirmative approval callback and a live
 post-switch validation callback. Failure restores the exact previous selector
 bytes, not a claim of restored query service. It never automatically falls back.
+
+For a restarted incumbent whose historical socket identity is unprovable,
+`registration_recovery` provides a narrower, owner-driven recovery contract for
+the exact local RAGFlow registration command. Archived citations explicitly make
+no historical socket claim. Fresh source-drift, current private socket ownership,
+and a separately pinned candidate citation/scope receipt are independent gates.
+Only the command value can change; unrelated TOML bytes are not rewritten.
+Use independently preserved launcher and binding files and a private controller
+lock directory. The lock serializes cooperating writers only: the owner must
+exclude concurrent registry editors for the short CAS transaction. Failed
+native readback restores exact previous bytes, not query availability; an
+observed outside edit is never overwritten. No activation CLI is included.
