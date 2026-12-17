@@ -18,3 +18,13 @@ activation authority. The rollback digest refers to the exact incumbent selector
 which the caller must preserve and independently verify before any authorized change.
 This preflight expects an explicit read-only selector binding; it does not claim a legacy
 hard-coded socket can be promoted without a separate adapter.
+
+`ragbridge.reader_route` reuses the private Unix listener for a separately
+named shadow socket. Existing installations can keep their original hard-pinned
+legacy callback until a controller explicitly supplies a pinned old/new binding
+pair and private selector. The selector adapter fails closed if an established
+pointer disappears, selects neither approved route, or the selected reader fails.
+The promotion library requires an independently approved plan and native post-switch
+validation callback; failed validation restores exact old bytes under the same
+controller lock unless an out-of-band writer changed the pointer. No activation CLI
+or existing MCP registration change is included.
