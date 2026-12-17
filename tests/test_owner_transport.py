@@ -113,3 +113,57 @@ class GateTests(unittest.TestCase):
   stock=Existing();native=LocalStock(D,18080,NAME,DIGEST,lambda:{},stock.connect,lambda *_:False)
   self.assertEqual(native.find_exact(NAME),[])
   self.assertEqual([method for method,_ in stock.calls],['GET','GET'])
+
+ def test_real_loopback_http_lost_ack_and_durable_resume(self):
+  import http.client
+  import http.server
+  import socket
+  import threading
+  class Native(http.server.BaseHTTPRequestHandler):
+   def log_message(self,*unused):pass
+   def answer(self, body):
+    self.send_response(200)
+    self.send_header('Content-Length',str(len(body)))
+    self.end_headers()
+    self.wfile.write(body)
+   def j(self, data):self.answer(json.dumps({'code':0,'data':data}).encode())
+   def do_GET(self):
+    self.server.gets+=1
+    base='/api/v1/datasets/'+D+'/documents'
+    if self.path==base+'?page=1&page_size=100':
+     rows=[{'id':DOC,'name':NAME,'ingestion_status':self.server.state,'chunk_count':int(self.server.state=='COMPLETED')}] if self.server.body else []
+     self.j({'docs':rows,'total':len(rows)})
+    elif self.path==base+'/'+DOC and self.server.body:self.answer(BODY)
+    else:self.send_error(404)
+   def do_POST(self):
+    public='/api/v1/datasets/'+D
+    payload=self.rfile.read(int(self.headers['Content-Length']))
+    if self.path==public+'/documents':
+     if self.server.body or NAME.encode() not in payload or BODY not in payload:
+      self.send_error(409);return
+     self.server.uploads+=1
+     self.server.body=True
+     self.close_connection=True
+     self.connection.shutdown(socket.SHUT_RDWR) # Write accepted; no HTTP reply.
+    elif self.path==public+'/chunks' and json.loads(payload)=={'document_ids':[DOC]}:
+     self.server.parses+=1; self.server.state='RUNNING';self.j([])
+    else:self.send_error(404)
+  with http.server.HTTPServer(('127.0.0.1',0),Native) as api, tempfile.TemporaryDirectory() as journal:
+   api.uploads=api.gets=api.parses=0;api.body=False;api.state='UNSTART'
+   t=threading.Thread(target=api.serve_forever,daemon=True);t.start()
+   try:
+    def fresh():return LocalStock(D,api.server_port,NAME,DIGEST,lambda:{},http.client.HTTPConnection,lambda doc,digest:doc==DOC and digest==DIGEST)
+    native=fresh()
+    old={'old.md':'a'*64};current=old|{'new.md':DIGEST}
+    go=lambda:writer.advance(Path(journal).resolve(),old,current,lambda _:BODY,native,dataset=D)['staged'][0]['status']
+    self.assertEqual(native.find_exact(NAME),[])
+    self.assertEqual(api.gets,2) # stable absence over two complete real HTTP GETs
+    self.assertEqual(go(),'hold_upload_uncertain')
+    native=fresh()
+    self.assertEqual(go(),'await_parse')
+    api.state='COMPLETED'
+    self.assertEqual(go(),'verified_stage')
+    self.assertEqual(go(),'verified_stage')
+    self.assertEqual((api.uploads,api.parses),(1,1))
+    with self.assertRaises(Refused):native._read('/api/v1/datasets/'+'e'*32+'/documents?page=1&page_size=100')
+   finally:api.shutdown();t.join(2)
