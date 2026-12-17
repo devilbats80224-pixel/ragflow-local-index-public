@@ -26,3 +26,25 @@ class Restart(unittest.TestCase):
   for changed in ({'listener_present':True},{'ordinary_marker_present':False},{'current_snapshot':'c'*64}):
    with self.subTest(changed=changed),self.assertRaises(ValueError):
     r.plan(pins,observed,**(base|changed))
+
+
+class StopOwnership(unittest.TestCase):
+ def setUp(self):
+  self.rows=[row(n,'stopped')|{'instance':None} for n in ('app',)+r.ROLES]
+  self.live=[dict(x,state='running',instance=str(i)*64) for i,x in enumerate(self.rows,1)]
+  self.boot='f'*64
+  self.started={x['role']:x['instance'] for x in self.live}
+ def test_wholly_stopped_grants_only_observed_instances(self):
+  lease,seal=r.seal_stop_lease(self.rows,self.live,boot_sha=self.boot,just_started=self.started)
+  self.assertEqual(r.authorized_stops(lease,seal,self.live,boot_sha=self.boot),tuple(x['role'] for x in self.live))
+  replaced=[*self.live];replaced[0]=dict(replaced[0],instance='e'*64)
+  with self.assertRaises(ValueError):r.authorized_stops(lease,seal,replaced,boot_sha=self.boot)
+  with self.assertRaises(ValueError):r.authorized_stops(lease,seal,self.live,boot_sha='a'*64)
+ def test_preexisting_or_partial_cohort_cannot_get_stop_lease(self):
+  for n in (1,len(self.live)):
+   with self.assertRaises(ValueError):r.seal_stop_lease(self.live[:n]+self.rows[n:],self.live,boot_sha=self.boot,just_started=self.started)
+  with self.assertRaises(ValueError):r.seal_stop_lease(self.rows,self.live[:2]+self.rows[2:],boot_sha=self.boot,just_started=self.started)
+
+ def test_mismatched_start_receipt_denied(self):
+  with self.assertRaises(ValueError):
+   r.seal_stop_lease(self.rows,self.live,boot_sha=self.boot,just_started={})
