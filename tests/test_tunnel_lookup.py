@@ -71,3 +71,27 @@ class TunnelLookupTests(unittest.TestCase):
         for invalid in ({**empty,'status':'ok'},{**payload(),'status':'no_verified_match'}):
             _,run=self.route(wrap(invalid))
             self.assertTrue(run(request())['result']['isError'])
+
+    def test_mcp_tool_metadata_is_ignored_and_never_sent_to_native(self):
+        sent,run=self.route()
+        request_with_meta=request(limit=2)
+        request_with_meta['params']['_meta']={'progressToken':17,'route':'unapproved','scope':['foreign.md']}
+        result=run(request_with_meta)
+        self.assertNotIn('isError',result['result'])
+        self.assertEqual(sent,[request(limit=2)])
+
+    def test_metadata_does_not_allow_arbitrary_params_or_lookup_arguments(self):
+        sent,run=self.route()
+        cases=[]
+        for k,v in [('scope',['foreign.md']),('_meta',None),('_meta',['string']),('_meta',{'x':'x'*2048}),('_meta',{'x':float('nan')})]:
+            q=request()
+            q['params'][k]=v
+            cases.append(q)
+        for name in ('scope','_meta','dataset'):
+            q=request()
+            q['params']['_meta']={'progressToken':12}
+            q['params']['arguments'][name]='cannot alter scope'
+            cases.append(q)
+        for case in cases:
+            self.assertTrue(run(case)['result']['isError'])
+        self.assertEqual(sent,[])

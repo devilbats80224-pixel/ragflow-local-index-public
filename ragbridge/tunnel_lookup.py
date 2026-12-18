@@ -7,6 +7,7 @@ from .dispatch import RAG
 
 _SHA=re.compile(r'[0-9a-f]{64}',re.ASCII)
 _ROW={'excerpt','heading','sha256','source_path','title'}
+_META_BYTES=2048
 
 def _path(path):
     return (type(path) is str and 1<=len(path)<=512 and path.isprintable() and '\\' not in path and
@@ -58,8 +59,14 @@ def make_tunnel_lookup(legacy_paths, load_inventory, native_lookup):
             (type(message['id']) is str and not 1<=len(message['id'])<=128)):
             raise ValueError('invalid request envelope')
         params=message['params']
-        if type(params) is not dict or set(params)!={'name','arguments'} or params['name']!=RAG:
+        # MCP transport metadata is not a tool argument or permission grant.
+        # Accept only its protocol slot, then rebuild the narrow native request.
+        if (type(params) is not dict or set(params) not in ({'name','arguments'},{'name','arguments','_meta'}) or
+            params['name']!=RAG or ('_meta' in params and type(params['_meta']) is not dict)):
             raise ValueError('invalid tool invocation')
+        if '_meta' in params and len(json.dumps(params['_meta'],ensure_ascii=False,
+                separators=(',',':'),allow_nan=False).encode('utf-8'))>_META_BYTES:
+            raise ValueError('tool metadata exceeds bound')
         args=params['arguments']
         if type(args) is not dict or set(args) not in ({'query'},{'query','limit'}):
             raise ValueError('invalid lookup arguments')
