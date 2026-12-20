@@ -46,6 +46,25 @@ def health_summary(out):
     return False,'unexpected healthz response'
 
 
+
+def safe_state(row):
+    state = row.get('Status')
+    if state not in {'created','running','paused','restarting','removing','exited','dead'}:
+        return 'unknown'
+    if state in {'exited','dead'}:
+        code=row.get('ExitCode')
+        suffix=f' code={code}' if type(code) is int and 0<=code<=255 else ' code=unknown'
+        return state+suffix+(' oom' if row.get('OOMKilled') is True else '')
+    health=row.get('Health')
+    v=health.get('Status') if type(health) is dict else None
+    return state+(f' health={v}' if v in {'starting','healthy','unhealthy'} else '')
+
+
+def probe_boundary(code):
+    return {7:'connection refused',28:'HTTP probe timed out',
+            127:'curl or exec command unavailable'}.get(code,'exec unavailable or probe failed')
+
+
 def admit(arch, cores, docker_major, memory_mib, disk, floor):
     if arch not in {'arm64','aarch64'} or cores < 4 or docker_major < 28:
         raise Hold('host ARM64, four cores and Docker Engine 28 required')
@@ -200,32 +219,67 @@ def main():
             if n['Labels'].get(OWNER)!=name or n['Internal'] is not True or \
                     n['Options'].get('com.docker.network.bridge.gateway_mode_ipv4')!='isolated':
                 raise Hold('create: candidate network not owned/internal/isolated')
+            by_role={}
             for i in cohort:
                 fmt='{"Config":{"Labels":{{json .Config.Labels}}},"Image":{{json .Image}},"HostConfig":{"Privileged":{{json .HostConfig.Privileged}},"PortBindings":{{json .HostConfig.PortBindings}},"ExtraHosts":{{json .HostConfig.ExtraHosts}},"Tmpfs":{{json .HostConfig.Tmpfs}}},"NetworkSettings":{"Networks":{{json .NetworkSettings.Networks}}},"Mounts":{{json .Mounts}}}'
                 row=json.loads(docker('verify empty container', 'inspect','-f',fmt,i))
                 role=row['Config']['Labels']['com.docker.compose.service']
                 if role not in ids or not container_ok(row,role,name,ids[role],mounts.get(role)):
                     raise Hold('create: role mount/image/network safety check refused')
+                if role in by_role:
+                    raise Hold('create: duplicate role assignment')
+                by_role[role]=i
+            if set(by_role)!=set(ROLES):
+                raise Hold('create: incomplete native role mapping')
+
+            def states():
+                return {r:safe_state(json.loads(docker('inspect '+r,'inspect','-f',
+                        '{"Status":{{json .State.Status}},"ExitCode":{{json .State.ExitCode}},'
+                        '"OOMKilled":{{json .State.OOMKilled}},"Health":'
+                        '{{if .State.Health}}{"Status":{{json .State.Health.Status}}}'
+                        '{{else}}null{{end}}}', i, limit=4))) for r,i in by_role.items()}
+
+            def report_states():
+                return '; '.join(f'{r}={o}' for r,o in sorted(states().items()))
+
             print('Six containers created; ownership and confinement verified.',flush=True)
-            docker('start empty native cohort',*cli,'start',limit=120)
+            try:
+                docker('start empty native cohort',*cli,'start',limit=120)
+            except Hold:
+                raise Hold('start: expected six running native roles; '+report_states()) from None
+            print('Native role state after start: '+report_states(),flush=True)
             until=time.monotonic()+240
             summary='no HTTP response'
+            next_role_check=0.0
             while time.monotonic()<until:
                 if disk()<3*GIB:
                     raise Hold('runtime Docker filesystem under 3 GiB reserve')
+                if time.monotonic()>=next_role_check:
+                    observed=states()
+                    terminal=[r for r,o in observed.items() if o.startswith(('exited','dead'))]
+                    if terminal:
+                        observations='; '.join(f'{r}={o}' for r,o in sorted(observed.items()))
+                        raise Hold('first terminal native role(s): '+','.join(sorted(terminal))+'; '+observations)
+                    next_role_check=time.monotonic()+12
                 try:
-                    out=docker('native no-auth health',*cli,'exec','-T','ragflow-cpu','curl',
-                               '--max-time','4','--silent','--write-out','\n%{http_code}',
-                               'http://127.0.0.1/api/v1/system/healthz',limit=8)
-                    ok,summary=health_summary(out)
-                    if ok:
-                        print('PASS: empty ARM64 cohort; native healthz confirmed DB, cache, search, storage, queue.',flush=True)
-                        break
-                except (Hold,ValueError):
-                    pass
+                    probe=subprocess.run(['docker','--host','unix:///var/run/docker.sock','exec',
+                        by_role['ragflow-cpu'],'curl','--max-time','4','--silent','--write-out',
+                        '\n%{http_code}','http://127.0.0.1/api/v1/system/healthz'],
+                        cwd=td,env=sterile,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                        timeout=8,check=False)
+                    if probe.returncode:
+                        summary=probe_boundary(probe.returncode)
+                    else:
+                        ok,summary=health_summary(probe.stdout)
+                        if ok:
+                            print('PASS: empty ARM64 cohort; native healthz confirmed DB, cache, search, storage, queue.',flush=True)
+                            break
+                except subprocess.TimeoutExpired:
+                    summary='Docker exec timed out'
                 time.sleep(4)
             else:
-                raise Hold('native healthz: expected all five OK within 240 seconds; last sanitized observation: '+summary)
+                raise Hold('native healthz: expected all five OK within 240 seconds; '
+                           'last sanitized observation: '+summary+'; native roles: '+report_states())
         finally:
             actual=members()
             if not all(owned(i) for i in actual) or (network in nets() and netinfo()['Labels'].get(OWNER)!=name):
