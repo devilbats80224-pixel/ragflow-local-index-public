@@ -14,3 +14,11 @@
 !/tests/test_generation.py
 !/tests/test_facade.py
 !/tests/test_owner_transport.py
+!/.github/workflows/native-arm-empty.yml
+!/ci/
+!/ci/arm_native/
+!/ci/arm_native/run.py
+!/ci/arm_native/pins.json
+!/ci/arm_native/kvrocks-entrypoint.sh
+!/ci/arm_native/service_conf.yaml.template
+!/tests/test_arm_native_empty.py

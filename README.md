@@ -65,3 +65,7 @@ verified current native citations and wrong-scope rejection, the exact frozen
 generation and current socket identity before using the reader. A stale or
 unverified listener stays unavailable; existing registrations and datasets
 are not changed by this helper.
+
+## Opt-in native ARM64 empty startup smoke
+
+The separate manually dispatched public Linux ARM64 Actions workflow runs one isolated, throwaway RAGFlow stack, including all five supporting services. It checks their unauthenticated native health response and then removes only the fixture's own resources. It pulls exact public registry digests, uses fresh temporary backend credentials and mounts no source data. No live notes, retained data, production credentials, deployment or rollback is tested. The job fails closed if capacity, image identity, isolation or native readiness is not established.
