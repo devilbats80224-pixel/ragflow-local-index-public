@@ -1,0 +1,17 @@
+name: Native ARM64 empty startup
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  empty-native:
+    name: Synthetic only / no production
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !github.event.repository.private
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prove native unauthenticated startup with empty databases
+        run: python3 -B ci/arm_native/run.py

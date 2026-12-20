@@ -1,0 +1,44 @@
+{
+  "es01": {
+    "cap_mib": 1152,
+    "compressed_bytes": 450766366,
+    "config": "sha256:23562195abe6c4d92cc3fb2a37e4c03fe2c4fc475b409bc01c98e0c9ea527c5a",
+    "manifest": "sha256:dfd29b525bbcab4db2a4331ceec6afad439b575876a33031d20d28066636ddc8",
+    "ref": "elasticsearch@sha256:58a3a280935d830215802322e9a0373faaacdfd646477aa7e718939c2f29292a"
+  },
+  "kvrocks": {
+    "cap_mib": 256,
+    "compressed_bytes": 64778619,
+    "config": "sha256:fd8e71ce4fce556a7522c01fff3dbfbd2da580f22920d151f7f2f06790b3074f",
+    "manifest": "sha256:009435d3375c9e666f4c8ef583286b4eda1949a4baf8b8a9cefab6ea678b8d45",
+    "ref": "apache/kvrocks@sha256:9e632c317c83c80d92f1c9d22ac6aa9f64d149e1f04ff2af5f15a5768a01c4b7"
+  },
+  "minio": {
+    "cap_mib": 256,
+    "compressed_bytes": 49185459,
+    "config": "sha256:076b58f8af6b053ac40d21e87e83d1bcbc1e4d7a651d12a3be0c551e92e91fbf",
+    "manifest": "sha256:2c00469c7b3b9537115727c059873869ec6d82b15fcabf8c75ff9961ae89161f",
+    "ref": "pgsty/silo@sha256:29a498b24669cae1fed11c1a2fb2b3d73c68829a0a9c0b14e71b386671d38fac"
+  },
+  "mysql": {
+    "cap_mib": 640,
+    "compressed_bytes": 175482194,
+    "config": "sha256:f6e7cfd1cb86c0741bf55f72560ce6d7799ada94a51f8f192a4d3b689b8496b4",
+    "manifest": "sha256:8f440d72abf5fe4b62b257bd2eeafcd44876502e6475b4b9561c35e10fe174f3",
+    "ref": "mysql@sha256:d58ac93387f644e4e040c636b8f50494e78e5afc27ca0a87348b2f577da2b7ff"
+  },
+  "nats": {
+    "cap_mib": 128,
+    "compressed_bytes": 6190833,
+    "config": "sha256:eff3cf3c1e911779b9fbfe69ca703bb69a2b7407e6227e3f9b70ebbca6f0a54d",
+    "manifest": "sha256:cfd028112c875c7eda23860b3554e5e990356a1057bb17dd09a20a243372f064",
+    "ref": "nats@sha256:bbfbb6c4cdaeb8a2e3ca57d3de30463a66a6c5181f324f3b680bcf858833d377"
+  },
+  "ragflow-cpu": {
+    "cap_mib": 896,
+    "compressed_bytes": 349074563,
+    "config": "sha256:2259bc76b14f0b3871166f041190242a9a2af9c52559b96a15d8559c898c0898",
+    "manifest": "sha256:57cd1e6e12f135e21e40a5916fcb3929ceb238699b39260d59a2495a745a1d3a",
+    "ref": "infiniflow/ragflow@sha256:ed8dff41a7530ed8fb037fe7479a7c535429d42fa8d00aec28b54bcbc056934d"
+  }
+}

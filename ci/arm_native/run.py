@@ -1,0 +1,248 @@
+"""Opt-in native RAGFlow startup with synthetic empty backends only."""
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+
+HERE = Path(__file__).parent
+GIB = 1 << 30
+ROLES = {'ragflow-cpu':896, 'mysql':640, 'es01':1152, 'minio':256, 'kvrocks':256, 'nats':128}
+DATA = {'mysql':('/var/lib/mysql',384), 'es01':('/usr/share/elasticsearch/data',640),
+        'minio':('/data',128), 'kvrocks':('/var/lib/kvrocks',128), 'nats':('/data',64)}
+HEALTH = {'db','redis','doc_engine','storage','message_queue','status'}
+PIN = re.compile(r'sha256:[a-f0-9]{64}\Z')
+OWNER = 'org.ragflow.synthetic-run'
+
+
+class Hold(RuntimeError):
+    pass
+
+
+def ready(value):
+    return type(value) is dict and set(value) == HEALTH and all(value[k] == 'ok' for k in HEALTH)
+
+
+def health_summary(out):
+    if len(out)>8192:
+        return False,'bounded response exceeded'
+    try:
+        body,code=out.rsplit(b'\n',1)
+        result=json.loads(body)
+        if code==b'200' and ready(result):
+            return True,'all five healthy'
+        if type(result) is dict:
+            unmet=','.join(sorted(k for k in HEALTH-{'status'} if result.get(k)!='ok'))
+            if unmet:
+                return False,'not healthy: '+unmet
+    except (ValueError,UnicodeError):
+        pass
+    return False,'unexpected healthz response'
+
+
+def admit(arch, cores, docker_major, memory_mib, disk, floor):
+    if arch not in {'arm64','aarch64'} or cores < 4 or docker_major < 28:
+        raise Hold('host ARM64, four cores and Docker Engine 28 required')
+    if memory_mib < sum(ROLES.values()) + 1536 + sum(x[1] for x in DATA.values()):
+        raise Hold('insufficient memory for role limits, bounded scratch and reserve')
+    if disk < floor * GIB:
+        raise Hold('insufficient free disk on Docker filesystem')
+
+
+def image_ok(row, pin):
+    name = pin['ref'].split('@',1)[0]
+    refs = {name+'@'+i for i in (pin['manifest'],pin['ref'].split('@')[1])}
+    return (row.get('Os') == 'linux' and row.get('Architecture') == 'arm64'
+            and bool(refs & set(row.get('RepoDigests') or ()))
+            and row.get('Id') in {pin['config'],pin['manifest'],pin['ref'].split('@')[1]})
+
+
+def container_ok(row, role, name, expected_image, allowed_bind):
+    host = row['HostConfig']
+    if (row['Config']['Labels'].get(OWNER) != name or row['Image'] != expected_image
+            or host.get('Privileged') or host.get('PortBindings') or host.get('ExtraHosts')
+            or set(host.get('Tmpfs') or ()) != ({'/tmp'} if role=='es01' else set()) |
+                ({DATA[role][0]} if role in DATA else set())
+            or set(row['NetworkSettings']['Networks']) != {name+'_internal'}):
+        return False
+    mounts = [m for m in row['Mounts'] if m['Type'] != 'tmpfs']
+    return (len(mounts) == int(allowed_bind is not None)
+            and all(m['Type'] == 'bind' and not m['RW']
+                    and (m['Source'],m['Destination']) == allowed_bind for m in mounts))
+
+
+def build(name, pins, file):
+    cred = {k:secrets.token_hex(24) for k in ('db','root','object','es','kv')}
+    def env(role, vals):
+        return file(role+'.env',''.join(f'{k}={v}\n' for k,v in vals.items()))
+    s = {r:{'image':pins[r]['ref'], 'pull_policy':'never','networks':['fixture'],
+             'restart':'no','mem_limit':cap*2**20,'cpus':0.65 if r in {'es01','ragflow-cpu'} else 0.35,
+             'pids_limit':192 if r in {'es01','ragflow-cpu'} else 96,
+             'security_opt':['no-new-privileges:true'], 'labels':{OWNER:name},
+             'logging':{'driver':'json-file','options':{'max-size':'5m','max-file':'2'}},
+             'tmpfs':([f'{DATA[r][0]}:size={DATA[r][1]}m,nosuid,nodev'] if r in DATA else [])}
+             for r,cap in ROLES.items()}
+    s['mysql'].update(env_file=[env('mysql',{'MYSQL_ROOT_PASSWORD':cred['root'],'MYSQL_DATABASE':'ragflow',
+                  'MYSQL_USER':'fixture','MYSQL_PASSWORD':cred['db']})],
+                  command=['--innodb-buffer-pool-size=128M','--max-connections=50'])
+    s['es01']['tmpfs'].append('/tmp:mode=1777,size=64m,nosuid,nodev')
+    s['es01'].update(env_file=[env('es',{'ELASTIC_PASSWORD':cred['es']})],
+        environment={'discovery.type':'single-node','xpack.security.enabled':'true',
+         'xpack.security.http.ssl.enabled':'false','xpack.security.transport.ssl.enabled':'false',
+         'ES_JAVA_OPTS':'-Xms384m -Xmx384m'})
+    s['minio'].update(env_file=[env('minio',{'MINIO_ROOT_USER':'fixtureonly','MINIO_ROOT_PASSWORD':cred['object']})],
+                     command=['server','/data'])
+    kv=file('kvrocks-entrypoint.sh',(HERE/'kvrocks-entrypoint.sh').read_text())
+    cfg=file('service_conf.yaml.template',(HERE/'service_conf.yaml.template').read_text())
+    mounts={'kvrocks':(kv,'/etc/kvrocks/entrypoint.sh'),
+            'ragflow-cpu':(cfg,'/ragflow/conf/service_conf.yaml.template')}
+    s['kvrocks'].update(env_file=[env('kv',{'REDIS_PASSWORD':cred['kv']})],user='0:0',
+                       entrypoint=['/bin/sh','/etc/kvrocks/entrypoint.sh'])
+    s['nats']['command']=['-js','-sd','/data','--http_port','8222']
+    s['ragflow-cpu'].update(command=['--disable-ingestor','--disable-syncer'],
+          depends_on=['mysql','minio','es01','kvrocks','nats'],
+          env_file=[env('ragflow',{'MYSQL_PASSWORD':cred['db'],'MINIO_PASSWORD':cred['object'],
+                                  'ELASTIC_PASSWORD':cred['es'],'REDIS_PASSWORD':cred['kv']})],
+          environment={'DB_TYPE':'mysql','DOC_ENGINE':'elasticsearch','STORAGE_IMPL':'MINIO',
+              'ES_HOST':'es01','ES_USER':'elastic','MYSQL_HOST':'mysql','MYSQL_USER':'fixture',
+              'MYSQL_DBNAME':'ragflow','MINIO_HOST':'minio','MINIO_USER':'fixtureonly',
+              'MINIO_BUCKET':'ragflow','KVROCKS_HOST':'kvrocks','NATS_HOST':'nats',
+              'NATS_PORT':'4222','KVROCKS_PORT':'6379','REGISTER_ENABLED':'0'})
+    for role,(src,dst) in mounts.items():
+        s[role]['volumes']=[f'{src}:{dst}:ro']
+    return {'name':name,'services':s,
+       'networks':{'fixture':{'name':name+'_internal','driver':'bridge','internal':True,
+              'enable_ipv6':False,'labels':{OWNER:name},
+              'driver_opts':{'com.docker.network.bridge.gateway_mode_ipv4':'isolated'}}}},mounts
+
+
+def main():
+    if not (os.getenv('GITHUB_ACTIONS')=='true' and os.getenv('RUNNER_ENVIRONMENT')=='github-hosted'
+            and os.getenv('RUNNER_OS')=='Linux' and os.getenv('RUNNER_ARCH')=='ARM64'
+            and os.getenv('GITHUB_EVENT_NAME')=='workflow_dispatch'):
+        raise Hold('explicit GitHub-hosted Linux ARM64 synthetic dispatch required')
+    event=json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())
+    if event['repository']['private'] is not False:
+        raise Hold('public repository required for free runner')
+    pins=json.loads((HERE/'pins.json').read_text())
+    if set(pins)!=set(ROLES) or any(not PIN.fullmatch(r[k]) for r in pins.values() for k in ('config','manifest')):
+        raise Hold('six exact public image pins required')
+    with tempfile.TemporaryDirectory(prefix='ragflow-arm-empty-') as td:
+        td=Path(td).resolve()
+        def file(n, value):
+            p=td/n
+            fd=os.open(p,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
+            with os.fdopen(fd,'w') as f: f.write(value)
+            return str(p)
+        config=td/'docker-cli'
+        config.mkdir(mode=0o700)
+        sterile={'HOME':str(td),'DOCKER_CONFIG':str(config),'PATH':'/usr/local/bin:/usr/bin:/bin'}
+        def docker(stage, *args, limit=25):
+            try:
+                return subprocess.run(['docker','--host','unix:///var/run/docker.sock',*args],
+                     cwd=td,env=sterile,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                     timeout=limit,check=True).stdout
+            except (subprocess.SubprocessError,OSError):
+                raise Hold(f'{stage}: Docker operation failed or timed out') from None
+        docker_version=int(docker('host tooling','version','-f','{{.Server.Version}}').split(b'.')[0])
+        diskroot=Path(docker('Docker storage','info','-f','{{.DockerRootDir}}').decode().strip())
+        def disk():
+            return shutil.disk_usage(diskroot if diskroot.is_dir() else Path('/')).free
+        def memory():
+            line=next(x for x in Path('/proc/meminfo').read_text().splitlines() if x.startswith('MemAvailable:'))
+            return int(line.split()[1])//1024
+        admit(platform.machine(),os.cpu_count() or 0,docker_version,memory(),disk(),8)
+        ids={}
+        for role,pin in pins.items():
+            if disk()<4*GIB:
+                raise Hold('before '+role+': Docker filesystem under 4 GiB reserve')
+            docker('public pull '+role,'pull','--platform','linux/arm64',pin['ref'],limit=180)
+            raw=docker('image pin '+role,'image','inspect','-f',
+                 '{"Os":{{json .Os}},"Architecture":{{json .Architecture}},"RepoDigests":{{json .RepoDigests}},"Id":{{json .Id}}}',
+                 pin['ref'])
+            row=json.loads(raw)
+            if not image_ok(row,pin):
+                raise Hold('image pin '+role+': exact linux/arm64 public digest mismatch')
+            ids[role]=row['Id']
+        admit(platform.machine(),os.cpu_count() or 0,docker_version,memory(),disk(),4)
+        print('Public pins verified and ARM64 resources admitted.',flush=True)
+        name='ragflow-arm-empty-'+secrets.token_hex(12)
+        network=name+'_internal'
+        spec,mounts=build(name,pins,file)
+        cf=file('compose.json',json.dumps(spec))
+        ef=file('compose-empty.env','')
+        cli=('compose','--project-directory',str(td),'--env-file',ef,'-f',cf,'-p',name)
+        def members():
+            return docker('owned cohort enumeration','ps','-aq','--no-trunc','--filter',
+                          'label=com.docker.compose.project='+name).decode().split()
+        def nets():
+            return docker('owned network enumeration','network','ls','--format','{{.Name}}').decode().split()
+        def owned(i):
+            return docker('ownership verification','inspect','-f','{{index .Config.Labels "'+OWNER+'"}}',i).decode().strip()==name
+        def netinfo():
+            return json.loads(docker('private network verification','network','inspect','-f',
+                '{"Internal":{{json .Internal}},"Labels":{{json .Labels}},"Options":{{json .Options}}}',network))
+        if members() or network in nets():
+            raise Hold('fixture name collision')
+        docker('compose syntax',*cli,'config','--quiet')
+        try:
+            docker('create empty native cohort',*cli,'create','--pull','never',limit=60)
+            cohort=members()
+            if len(cohort)!=6 or not all(owned(i) for i in cohort):
+                raise Hold('create: expected six owned containers')
+            n=netinfo()
+            if n['Labels'].get(OWNER)!=name or n['Internal'] is not True or \
+                    n['Options'].get('com.docker.network.bridge.gateway_mode_ipv4')!='isolated':
+                raise Hold('create: candidate network not owned/internal/isolated')
+            for i in cohort:
+                fmt='{"Config":{"Labels":{{json .Config.Labels}}},"Image":{{json .Image}},"HostConfig":{"Privileged":{{json .HostConfig.Privileged}},"PortBindings":{{json .HostConfig.PortBindings}},"ExtraHosts":{{json .HostConfig.ExtraHosts}},"Tmpfs":{{json .HostConfig.Tmpfs}}},"NetworkSettings":{"Networks":{{json .NetworkSettings.Networks}}},"Mounts":{{json .Mounts}}}'
+                row=json.loads(docker('verify empty container', 'inspect','-f',fmt,i))
+                role=row['Config']['Labels']['com.docker.compose.service']
+                if role not in ids or not container_ok(row,role,name,ids[role],mounts.get(role)):
+                    raise Hold('create: role mount/image/network safety check refused')
+            print('Six containers created; ownership and confinement verified.',flush=True)
+            docker('start empty native cohort',*cli,'start',limit=120)
+            until=time.monotonic()+240
+            summary='no HTTP response'
+            while time.monotonic()<until:
+                if disk()<3*GIB:
+                    raise Hold('runtime Docker filesystem under 3 GiB reserve')
+                try:
+                    out=docker('native no-auth health',*cli,'exec','-T','ragflow-cpu','curl',
+                               '--max-time','4','--silent','--write-out','\n%{http_code}',
+                               'http://127.0.0.1/api/v1/system/healthz',limit=8)
+                    ok,summary=health_summary(out)
+                    if ok:
+                        print('PASS: empty ARM64 cohort; native healthz confirmed DB, cache, search, storage, queue.',flush=True)
+                        break
+                except (Hold,ValueError):
+                    pass
+                time.sleep(4)
+            else:
+                raise Hold('native healthz: expected all five OK within 240 seconds; last sanitized observation: '+summary)
+        finally:
+            actual=members()
+            if not all(owned(i) for i in actual) or (network in nets() and netinfo()['Labels'].get(OWNER)!=name):
+                raise Hold('cleanup refused: independently owned fixture resources not proven')
+            if actual:
+                docker('cleanup exact owned containers','rm','-fv',*actual,limit=30)
+            if network in nets():
+                docker('cleanup exact owned network','network','rm',network,limit=30)
+
+
+if __name__=='__main__':
+    def interrupt(_signal, _frame):
+        raise Hold('synthetic fixture interrupted')
+    for signum in (signal.SIGTERM,signal.SIGINT):
+        signal.signal(signum,interrupt)
+    try:
+        main()
+    except (Hold,KeyError,ValueError,OSError) as error:
+        print('FAIL: '+(str(error) if isinstance(error,Hold) else 'fixture configuration or receipt shape invalid'),flush=True)
+        raise SystemExit(1)

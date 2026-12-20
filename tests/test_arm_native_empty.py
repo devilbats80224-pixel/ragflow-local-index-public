@@ -1,0 +1,71 @@
+import copy
+import importlib.util
+import json
+from pathlib import Path
+import unittest
+
+ROOT=Path(__file__).resolve().parent.parent
+spec=importlib.util.spec_from_file_location('arm_empty',ROOT/'ci/arm_native/run.py')
+arm=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(arm)
+
+
+class EmptyNative(unittest.TestCase):
+    def test_admission(self):
+        for args in [('x86_64',4,8192,8*arm.GIB,8),('aarch64',3,8192,8*arm.GIB,8),
+                     ('aarch64',4,4096,8*arm.GIB,8),('aarch64',4,8192,7*arm.GIB,8)]:
+            with self.assertRaises(arm.Hold):
+                arm.admit(args[0],args[1],28,*args[2:])
+        arm.admit('aarch64',4,28,8192,8*arm.GIB,8)
+
+    def test_health_exact_and_redaction(self):
+        ok={n:'ok' for n in arm.HEALTH}
+        self.assertTrue(arm.health_summary(json.dumps(ok).encode()+b'\n200')[0])
+        for dependency in arm.HEALTH-{'status'}:
+            fail=ok|{dependency:'nok','_meta':{'private':'VALUE MUST NEVER LEAK'}}
+            self.assertEqual(arm.health_summary(json.dumps(fail).encode()+b'\n500'),
+                             (False,'not healthy: '+dependency))
+        self.assertFalse(arm.health_summary(json.dumps(ok).encode()+b'\n503')[0])
+        self.assertFalse(arm.health_summary(b'garbage')[0])
+
+    def test_public_pins_and_empty_build(self):
+        pins=json.loads((arm.HERE/'pins.json').read_text())
+        files={}
+        def save(n,b):
+            files[n]=b
+            return '/scratch/'+n
+        built,mounts=arm.build('fixture',pins,save)
+        self.assertEqual(set(built['services']),set(arm.ROLES))
+        self.assertEqual(set(mounts),{'ragflow-cpu','kvrocks'})
+        self.assertNotIn('volumes',built)
+        n=built['networks']['fixture']
+        self.assertTrue(n['internal'])
+        self.assertEqual(n['driver_opts'],{'com.docker.network.bridge.gateway_mode_ipv4':'isolated'})
+        for role,svc in built['services'].items():
+            self.assertFalse(set(svc)&{'ports','extra_hosts','privileged','network_mode'})
+            self.assertEqual(svc['pull_policy'],'never')
+            self.assertEqual(svc['networks'],['fixture'])
+            p=pins[role]
+            row={'Id':p['config'],'Os':'linux','Architecture':'arm64','RepoDigests':[p['ref']]}
+            self.assertTrue(arm.image_ok(row,p))
+            self.assertFalse(arm.image_ok(row|{'Architecture':'amd64'},p))
+            self.assertFalse(arm.image_ok(row|{'Id':'sha256:'+'0'*64},p))
+        self.assertEqual(files['mysql.env'].split('MYSQL_PASSWORD=')[1].strip(),
+                         files['ragflow.env'].split('MYSQL_PASSWORD=')[1].splitlines()[0])
+
+    def test_ownership_and_confinement(self):
+        name='fixture'
+        mount=('/scratch/kv.sh','/etc/kvrocks/entrypoint.sh')
+        row={'Config':{'Labels':{arm.OWNER:name}},'Image':'expected',
+             'HostConfig':{'Tmpfs':{'/var/lib/kvrocks':'size=128m'}},
+             'NetworkSettings':{'Networks':{name+'_internal':{}}},
+             'Mounts':[{'Type':'bind','RW':False,'Source':mount[0],'Destination':mount[1]}]}
+        self.assertTrue(arm.container_ok(row,'kvrocks',name,'expected',mount))
+        for change in ({'ExtraHosts':['host:1.2.3.4']},{'Privileged':True},{'PortBindings':{'80/tcp':[]}},
+                       {'Tmpfs':{'/not-real':'size=256m'}}):
+            variant=copy.deepcopy(row)
+            variant['HostConfig'].update(change)
+            self.assertFalse(arm.container_ok(variant,'kvrocks',name,'expected',mount))
+        self.assertFalse(arm.container_ok(row,'kvrocks','other','expected',mount))
+        self.assertFalse(arm.container_ok(row|{'Mounts':row['Mounts']+[{'Type':'volume'}]},
+                                          'kvrocks',name,'expected',mount))
