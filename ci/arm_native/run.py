@@ -65,6 +65,19 @@ def probe_boundary(code):
             127:'curl or exec command unavailable'}.get(code,'exec unavailable or probe failed')
 
 
+
+def start_ordered(start_dependencies, database_probe, start_app, *, expired, pause):
+    """Gate the pre-nginx migrations on the fixture app account's SQL query."""
+    start_dependencies()
+    while True:
+        if database_probe():
+            start_app()
+            return
+        if expired():
+            raise Hold('synthetic MySQL app account/schema not ready for startup migration')
+        pause()
+
+
 def admit(arch, cores, docker_major, memory_mib, disk, floor):
     if arch not in {'arm64','aarch64'} or cores < 4 or docker_major < 28:
         raise Hold('host ARM64, four cores and Docker Engine 28 required')
@@ -243,10 +256,36 @@ def main():
                 return '; '.join(f'{r}={o}' for r,o in sorted(states().items()))
 
             print('Six containers created; ownership and confinement verified.',flush=True)
+            until_sql=time.monotonic()+120
+
+            def probe_database():
+                observed=states()
+                if observed['mysql'].startswith(('exited','dead')):
+                    raise Hold('synthetic MySQL exited before app start: '+observed['mysql'])
+                # Named bridge host and TCP deliberately exclude the MySQL
+                # entrypoint's bootstrap-only Unix-socket server. MYSQL_PWD
+                # remains inside this synthetic container and is never printed.
+                command=('export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql --protocol=TCP '
+                         '--host=mysql --connect-timeout=4 --batch --skip-column-names '
+                         '--user="$MYSQL_USER" --database="$MYSQL_DATABASE" --execute="SELECT 1"')
+                try:
+                    out=docker('synthetic database readiness','exec',by_role['mysql'],
+                               'sh','-ec',command,limit=7)
+                except Hold:
+                    return False
+                return out.strip()==b'1'
+
             try:
-                docker('start empty native cohort',*cli,'start',limit=120)
-            except Hold:
-                raise Hold('start: expected six running native roles; '+report_states()) from None
+                start_ordered(
+                    lambda:docker('start five isolated dependencies','start',
+                                  *(by_role[r] for r in DATA),limit=60),
+                    probe_database,
+                    lambda:docker('start native application','start',by_role['ragflow-cpu'],limit=45),
+                    expired=lambda:time.monotonic()>=until_sql,
+                    pause=lambda:time.sleep(3))
+            except Hold as exc:
+                raise Hold('startup prerequisite: '+str(exc)+'; '+report_states()) from None
+            print('Synthetic MySQL app user/schema accepted a private TCP query before native app start.',flush=True)
             print('Native role state after start: '+report_states(),flush=True)
             until=time.monotonic()+240
             summary='no HTTP response'

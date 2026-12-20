@@ -84,3 +84,18 @@ class EmptyNative(unittest.TestCase):
         self.assertEqual(arm.probe_boundary(28),'HTTP probe timed out')
         self.assertEqual(arm.probe_boundary(127),'curl or exec command unavailable')
         self.assertEqual(arm.probe_boundary(255),'exec unavailable or probe failed')
+
+    def test_application_waits_for_authenticated_backend(self):
+        events=[]
+        answers=iter((False,False,True))
+        arm.start_ordered(lambda:events.append('dependencies'),
+                          lambda:(events.append('database probe'),next(answers))[1],
+                          lambda:events.append('app'), expired=lambda:False,
+                          pause=lambda:events.append('pause'))
+        self.assertEqual(events,['dependencies','database probe','pause',
+                                 'database probe','pause','database probe','app'])
+        events.clear()
+        with self.assertRaisesRegex(arm.Hold,'MySQL.*not ready'):
+            arm.start_ordered(lambda:events.append('dependencies'),lambda:False,
+                              lambda:events.append('app'),expired=lambda:True,pause=lambda:None)
+        self.assertEqual(events,['dependencies'])
