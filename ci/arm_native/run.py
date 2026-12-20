@@ -96,6 +96,10 @@ SHELL_STAGES = {
 }
 NATIVE_FATAL = {
     b'Failed to initialize configuration':'config_init_failed',
+    b'no in-process DeepDoc backend serving: provide the local ORT runtime + models and build with -tags cgo':'deepdoc_not_serving',
+    b'invalid deepdoc inference concurrency':'deepdoc_concurrency_failed',
+    b'invalid deepdoc inference cpu cores':'deepdoc_cpu_cores_failed',
+    b'invalid deepdoc inference configuration':'deepdoc_config_failed',
     b'Failed to initialize database':'database_init_failed',
     b'Database has a newer version':'database_version_failed',
     b'Failed to initialize doc engine':'doc_engine_init_failed',
@@ -107,6 +111,14 @@ NATIVE_FATAL = {
     b'Failed to initialize cl100k_base tokenizer':'bpe_init_failed',
     b'Failed to initialize query builder':'query_builder_init_failed',
 }
+NATIVE_ERROR_PREFIX = {
+    b'Failed to initialize configuration':'config_init_failed',
+    b'Failed to initialize audit logger':'audit_init_failed',
+    b'Failed to register in-process DeepDoc backend':'deepdoc_register_failed',
+    b'Failed to start EE server':'api_bootstrap_failed',
+}
+NATIVE_LOGGERS = {b'api_server',b'api_server_9380'}
+
 NATIVE_CODES = {1,2,126,127,130,137,139,143}
 
 
@@ -119,9 +131,24 @@ def safe_native_stages(lines):
             continue
         tag=SHELL_STAGES.get(line)
         fields=line.split(b'\t',4)
-        if tag is None and len(fields)>=4 and fields[1] in {b'error',b'fatal'}:
-            if re.fullmatch(rb'\d{4}-\d{2}-\d{2}T[0-9:.+-]+Z?',fields[0]):
-                tag=NATIVE_FATAL.get(fields[3])
+        if tag is None and len(fields)>=4 and re.fullmatch(
+                rb'\d{4}-\d{2}-\d{2}T[0-9:.+-]+Z?',fields[0]):
+            level,logger,message = fields[1:4]
+            named=logger in NATIVE_LOGGERS
+            # Upstream uses .Named with no zap.AddCaller; permit known caller
+            # field on exact fatal text only (older display configurations).
+            caller=bool(re.fullmatch(rb'(cmd/ragflow_server|api/server)\.go:[0-9]+',logger))
+            if level==b'fatal' and (named or caller):
+                tag=NATIVE_FATAL.get(message)
+            elif level==b'error' and named:
+                # common.Error emits message + comma-space + detail. Match the
+                # first field only; never consider or reveal the detail.
+                prefix, sep, _ = message.partition(b', ')
+                if sep:
+                    tag=NATIVE_ERROR_PREFIX.get(prefix)
+            elif (level==b'warn' and named and
+                    message==b'in-process DeepDoc backend unavailable'):
+                tag='deepdoc_ort_init_failed'
         if tag is None:
             m=re.fullmatch(rb'RAGFlow go server exited with code ([0-9]{1,3})\. Restarting in 1 second\.\.\.',line)
             if m:
@@ -129,6 +156,8 @@ def safe_native_stages(lines):
                 tag=f'native_api_exit_{code}' if code in NATIVE_CODES else 'native_api_exit_unclassified'
         if tag is None and line.startswith(b'Failed to start API server: '):
             tag='native_api_start_failed'
+        if tag is None and re.fullmatch(rb'Failed to resolve API server port: [0-9]{1,5}',line):
+            tag='api_port_config_failed'
         if tag is not None and (not events or events[-1]!=tag):
             events.append(tag)
     return tuple(events[-12:])
