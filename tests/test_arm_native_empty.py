@@ -69,3 +69,18 @@ class EmptyNative(unittest.TestCase):
         self.assertFalse(arm.container_ok(row,'kvrocks','other','expected',mount))
         self.assertFalse(arm.container_ok(row|{'Mounts':row['Mounts']+[{'Type':'volume'}]},
                                           'kvrocks',name,'expected',mount))
+
+    def test_native_startup_diagnostics_redact_and_classify(self):
+        running={'Status':'running','ExitCode':0,'OOMKilled':False,'Health':{'Status':'starting'},
+                 'Error':'do not leak this','arbitrary':{'secret':'must not be printed'}}
+        self.assertEqual(arm.safe_state(running),'running health=starting')
+        self.assertEqual(arm.safe_state(running|{'Status':'exited','ExitCode':1,'OOMKilled':False}),
+                         'exited code=1')
+        self.assertEqual(arm.safe_state(running|{'Status':'exited','ExitCode':137,'OOMKilled':True}),
+                         'exited code=137 oom')
+        self.assertEqual(arm.safe_state(running|{'Status':'unknown leaked detail'}),'unknown')
+        self.assertNotIn('secret',arm.safe_state(running))
+        self.assertEqual(arm.probe_boundary(7),'connection refused')
+        self.assertEqual(arm.probe_boundary(28),'HTTP probe timed out')
+        self.assertEqual(arm.probe_boundary(127),'curl or exec command unavailable')
+        self.assertEqual(arm.probe_boundary(255),'exec unavailable or probe failed')
