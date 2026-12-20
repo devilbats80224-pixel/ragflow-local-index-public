@@ -14,3 +14,4 @@
 !/tests/test_generation.py
 !/tests/test_facade.py
 !/tests/test_owner_transport.py
+!/tests/test_frozen_reader.py

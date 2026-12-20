@@ -65,3 +65,10 @@ verified current native citations and wrong-scope rejection, the exact frozen
 generation and current socket identity before using the reader. A stale or
 unverified listener stays unavailable; existing registrations and datasets
 are not changed by this helper.
+
+The frozen reader adapter binds a reviewed generation seal to authenticated
+native catalog and exact-original readbacks, retaining only active documents as
+query inputs. Retired rows remain in the expected catalog but cannot be
+selected by the adapter. Live source changes are tracked separately from query
+availability. The repository tests use synthetic documents; the adapter does
+not provision a native reader, enable a writer, or select a live generation.
