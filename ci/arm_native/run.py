@@ -5,6 +5,7 @@ from pathlib import Path
 import platform
 import re
 import secrets
+import selectors
 import shutil
 import signal
 import subprocess
@@ -81,6 +82,83 @@ def start_ordered(start_dependencies, database_probe, start_app, *, expired, pau
         if expired():
             raise Hold('synthetic MySQL app account/schema not ready for startup migration')
         pause()
+
+
+
+# Literal messages in stock v1.0.0 docker/entrypoint.sh and
+# cmd/ragflow_server.go / internal/server/api/server.go. Never print payloads
+# or select an event by text found inside structured error/detail fields.
+SHELL_STAGES = {
+    b'Running model provider table migrations...':'migration_starting',
+    b'Starting nginx...':'nginx_starting',
+    b'Starting RAGFlow go server...':'native_api_starting',
+    b'Attempt to start RAGFlow go server...':'native_api_attempt',
+}
+NATIVE_FATAL = {
+    b'Failed to initialize configuration':'config_init_failed',
+    b'Failed to initialize database':'database_init_failed',
+    b'Database has a newer version':'database_version_failed',
+    b'Failed to initialize doc engine':'doc_engine_init_failed',
+    b'Failed to initialize Kvrocks':'kvrocks_init_failed',
+    b'Failed to initialize message queue engine':'message_queue_init_failed',
+    b'Failed to initialize billing':'billing_init_failed',
+    b'Failed to start billing':'billing_start_failed',
+    b'Failed to initialize tokenizer':'tokenizer_init_failed',
+    b'Failed to initialize cl100k_base tokenizer':'bpe_init_failed',
+    b'Failed to initialize query builder':'query_builder_init_failed',
+}
+NATIVE_CODES = {1,2,126,127,130,137,139,143}
+
+
+def safe_native_stages(lines):
+    events=[]
+    for i,line in enumerate(lines):
+        if i>=192:
+            break
+        if len(line)>8192:
+            continue
+        tag=SHELL_STAGES.get(line)
+        fields=line.split(b'\t',4)
+        if tag is None and len(fields)>=4 and fields[1] in {b'error',b'fatal'}:
+            if re.fullmatch(rb'\d{4}-\d{2}-\d{2}T[0-9:.+-]+Z?',fields[0]):
+                tag=NATIVE_FATAL.get(fields[3])
+        if tag is None:
+            m=re.fullmatch(rb'RAGFlow go server exited with code ([0-9]{1,3})\. Restarting in 1 second\.\.\.',line)
+            if m:
+                code=int(m[1])
+                tag=f'native_api_exit_{code}' if code in NATIVE_CODES else 'native_api_exit_unclassified'
+        if tag is None and line.startswith(b'Failed to start API server: '):
+            tag='native_api_start_failed'
+        if tag is not None and (not events or events[-1]!=tag):
+            events.append(tag)
+    return tuple(events[-12:])
+
+
+def bounded_owned_stage_probe(args, cwd, env, timeout=6):
+    # Solely newly verified synthetic container, no credential lookup. Process
+    # a bounded log stream in memory and return static labels only. No artifacts.
+    with subprocess.Popen(args,cwd=cwd,env=env,stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT) as child:
+        buf=bytearray()
+        with selectors.DefaultSelector() as sel:
+            sel.register(child.stdout, selectors.EVENT_READ)
+            end=time.monotonic()+timeout
+            while len(buf)<128*1024 and time.monotonic()<end:
+                if not sel.select(max(0,end-time.monotonic())):
+                    break
+                chunk=os.read(child.stdout.fileno(),min(4096,128*1024-len(buf)))
+                if not chunk:
+                    break
+                buf.extend(chunk)
+        if child.poll() is None:
+            child.kill() # docker logs client only; never the container
+        child.wait(timeout=2)
+        # Ignore final fragments on cutoff; keep no contents outside this call.
+        end=buf.rfind(b'\n')
+        try:
+            return safe_native_stages(bytes(buf[:end]).split(b'\n')) if end>=0 else ()
+        finally:
+            buf[:] = b'\0'*len(buf)
 
 
 def admit(arch, cores, docker_major, memory_mib, disk, floor):
@@ -263,6 +341,17 @@ def main():
             def report_states():
                 return '; '.join(f'{r}={o}' for r,o in sorted(states().items()))
 
+            def stage_summary():
+                app=by_role['ragflow-cpu']
+                if not owned(app):
+                    return 'withheld because fixture ownership changed'
+                try:
+                    tags=bounded_owned_stage_probe(['docker','--host','unix:///var/run/docker.sock',
+                         'logs','--tail','120',app],td,sterile)
+                except (OSError,subprocess.SubprocessError):
+                    return 'stage probe unavailable'
+                return ','.join(tags) if tags else 'no allowlisted native event'
+
             print('Six containers created; ownership and confinement verified.',flush=True)
             until_sql=time.monotonic()+120
 
@@ -318,7 +407,7 @@ def main():
                     terminal=[r for r,o in observed.items() if o.startswith(('exited','dead'))]
                     if terminal:
                         observations='; '.join(f'{r}={o}' for r,o in sorted(observed.items()))
-                        raise Hold('first terminal native role(s): '+','.join(sorted(terminal))+'; '+observations)
+                        raise Hold('first terminal native role(s): '+','.join(sorted(terminal))+'; '+observations+'; native stages: '+stage_summary())
                     next_role_check=time.monotonic()+12
                 ok,summary=health_probe(80)
                 if ok:
@@ -331,7 +420,7 @@ def main():
                 _,backend_summary=health_probe(9380)
                 raise Hold('native healthz: expected all five OK within 240 seconds; '
                            'nginx localhost:80: '+summary+'; native localhost:9380: '
-                           +backend_summary+'; native roles: '+report_states())
+                           +backend_summary+'; native roles: '+report_states()+'; native stages: '+stage_summary())
         finally:
             actual=members()
             if not all(owned(i) for i in actual) or (network in nets() and netinfo()['Labels'].get(OWNER)!=name):
