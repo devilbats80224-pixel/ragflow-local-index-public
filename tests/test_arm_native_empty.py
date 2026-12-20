@@ -99,3 +99,21 @@ class EmptyNative(unittest.TestCase):
             arm.start_ordered(lambda:events.append('dependencies'),lambda:False,
                               lambda:events.append('app'),expired=lambda:True,pause=lambda:None)
         self.assertEqual(events,['dependencies'])
+
+    def test_kvrocks_probe_matches_local_password_and_port(self):
+        pins=json.loads((arm.HERE/'pins.json').read_text())
+        built,_=arm.build('fixture',pins,lambda n,_:'/scratch/'+n)
+        probe=built['services']['kvrocks']['healthcheck']['test']
+        self.assertEqual(probe[0],'CMD-SHELL')
+        self.assertIn('REDISCLI_AUTH="$$REDIS_PASSWORD"',probe[1])
+        self.assertIn('-p 6379',probe[1])
+        self.assertIn('grep -Fxq PONG',probe[1])
+        self.assertNotIn('NOAUTH',probe[1])
+
+    def test_health_boundary_keeps_only_public_http_class(self):
+        self.assertEqual(arm.health_summary(b'<html>private payload</html>\n502'),
+                         (False,'HTTP 502; response not native JSON'))
+        self.assertEqual(arm.health_summary(b'{"private_field":"secret"}\n200'),
+                         (False,'HTTP 200; unexpected native JSON shape'))
+        self.assertEqual(arm.health_summary(b'{"private_field":"secret"}\nABC'),
+                         (False,'invalid HTTP status framing'))

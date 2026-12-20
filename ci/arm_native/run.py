@@ -34,17 +34,22 @@ def health_summary(out):
         return False,'bounded response exceeded'
     try:
         body,code=out.rsplit(b'\n',1)
+    except ValueError:
+        return False,'invalid HTTP status framing'
+    if not re.fullmatch(rb'[1-5][0-9]{2}',code):
+        return False,'invalid HTTP status framing'
+    status='HTTP '+code.decode('ascii')
+    try:
         result=json.loads(body)
-        if code==b'200' and ready(result):
-            return True,'all five healthy'
-        if type(result) is dict:
-            unmet=','.join(sorted(k for k in HEALTH-{'status'} if result.get(k)!='ok'))
-            if unmet:
-                return False,'not healthy: '+unmet
     except (ValueError,UnicodeError):
-        pass
-    return False,'unexpected healthz response'
-
+        return False,status+'; response not native JSON'
+    if code==b'200' and ready(result):
+        return True,'all five healthy'
+    if type(result) is dict and HEALTH<=set(result):
+        unmet=','.join(sorted(k for k in HEALTH-{'status'} if result.get(k)!='ok'))
+        if unmet:
+            return False,'not healthy: '+unmet
+    return False,status+'; unexpected native JSON shape'
 
 
 def safe_state(row):
@@ -135,7 +140,10 @@ def build(name, pins, file):
     mounts={'kvrocks':(kv,'/etc/kvrocks/entrypoint.sh'),
             'ragflow-cpu':(cfg,'/ragflow/conf/service_conf.yaml.template')}
     s['kvrocks'].update(env_file=[env('kv',{'REDIS_PASSWORD':cred['kv']})],user='0:0',
-                       entrypoint=['/bin/sh','/etc/kvrocks/entrypoint.sh'])
+                       entrypoint=['/bin/sh','/etc/kvrocks/entrypoint.sh'],
+                       healthcheck={'test':['CMD-SHELL',
+                         'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli -h 127.0.0.1 -p 6379 --raw ping 2>/dev/null | grep -Fxq PONG'],
+                         'interval':'5s','timeout':'3s','retries':12,'start_period':'20s'})
     s['nats']['command']=['-js','-sd','/data','--http_port','8222']
     s['ragflow-cpu'].update(command=['--disable-ingestor','--disable-syncer'],
           depends_on=['mysql','minio','es01','kvrocks','nats'],
@@ -288,6 +296,18 @@ def main():
             print('Synthetic MySQL app user/schema accepted a private TCP query before native app start.',flush=True)
             print('Native role state after start: '+report_states(),flush=True)
             until=time.monotonic()+240
+            def health_probe(port):
+                try:
+                    probe=subprocess.run(['docker','--host','unix:///var/run/docker.sock','exec',
+                        by_role['ragflow-cpu'],'curl','--max-time','4','--silent','--write-out',
+                        '\n%{http_code}',f'http://127.0.0.1:{port}/api/v1/system/healthz'],
+                        cwd=td,env=sterile,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                        timeout=8,check=False)
+                    return ((False,probe_boundary(probe.returncode)) if probe.returncode
+                            else health_summary(probe.stdout))
+                except subprocess.TimeoutExpired:
+                    return False,'Docker exec timed out'
+
             summary='no HTTP response'
             next_role_check=0.0
             while time.monotonic()<until:
@@ -300,25 +320,18 @@ def main():
                         observations='; '.join(f'{r}={o}' for r,o in sorted(observed.items()))
                         raise Hold('first terminal native role(s): '+','.join(sorted(terminal))+'; '+observations)
                     next_role_check=time.monotonic()+12
-                try:
-                    probe=subprocess.run(['docker','--host','unix:///var/run/docker.sock','exec',
-                        by_role['ragflow-cpu'],'curl','--max-time','4','--silent','--write-out',
-                        '\n%{http_code}','http://127.0.0.1/api/v1/system/healthz'],
-                        cwd=td,env=sterile,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
-                        timeout=8,check=False)
-                    if probe.returncode:
-                        summary=probe_boundary(probe.returncode)
-                    else:
-                        ok,summary=health_summary(probe.stdout)
-                        if ok:
-                            print('PASS: empty ARM64 cohort; native healthz confirmed DB, cache, search, storage, queue.',flush=True)
-                            break
-                except subprocess.TimeoutExpired:
-                    summary='Docker exec timed out'
+                ok,summary=health_probe(80)
+                if ok:
+                    if states()['kvrocks']=='running health=healthy':
+                        print('PASS: empty ARM64 cohort; native healthz confirmed DB, cache, search, storage, queue.',flush=True)
+                        break
+                    summary='native healthz passed; authenticated Kvrocks readiness unconfirmed'
                 time.sleep(4)
             else:
+                _,backend_summary=health_probe(9380)
                 raise Hold('native healthz: expected all five OK within 240 seconds; '
-                           'last sanitized observation: '+summary+'; native roles: '+report_states())
+                           'nginx localhost:80: '+summary+'; native localhost:9380: '
+                           +backend_summary+'; native roles: '+report_states())
         finally:
             actual=members()
             if not all(owned(i) for i in actual) or (network in nets() and netinfo()['Labels'].get(OWNER)!=name):
