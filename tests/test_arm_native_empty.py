@@ -141,3 +141,20 @@ class EmptyNative(unittest.TestCase):
         self.assertEqual(arm.bounded_owned_stage_probe([sys.executable,'-c',command],
                             ROOT,{'PATH':os.defpath}),('nginx_starting',))
         self.assertEqual(len(arm.safe_native_stages([b'Starting nginx...',b'Starting RAGFlow go server...']*200)),12)
+
+    def test_exact_named_zap_error_prefix_and_deepdoc_fatal(self):
+        head=b'2026-12-20T04:21:31.166Z\t'
+        failed=b'Failed to register in-process DeepDoc backend'
+        lines=[
+            head+b'error\tapi_server\t'+failed+b', private runtime detail',
+            head+b'warn\tapi_server\tin-process DeepDoc backend unavailable\t{"reason":"private"}',
+            head+b'fatal\tapi_server\tno in-process DeepDoc backend serving: provide the local ORT runtime + models and build with -tags cgo\t{"model_dir":"private"}',
+            head+b'error\tapi_server_9380\tFailed to initialize audit logger, private detail',
+            head+b'error\tunrelated\t'+failed+b', false positive from unknown logger',
+            head+b'error\tapi_server\t'+failed+b': lookalike',
+            head+b'info\tapi_server\tunrelated\t{"error":"'+failed+b', lookalike"}',
+            b'Failed to resolve API server port: 0',
+        ]
+        self.assertEqual(arm.safe_native_stages(lines),
+                         ('deepdoc_register_failed','deepdoc_ort_init_failed','deepdoc_not_serving',
+                          'audit_init_failed','api_port_config_failed'))
