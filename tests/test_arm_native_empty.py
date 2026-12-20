@@ -1,6 +1,8 @@
 import copy
 import importlib.util
 import json
+import os
+import sys
 from pathlib import Path
 import unittest
 
@@ -117,3 +119,25 @@ class EmptyNative(unittest.TestCase):
                          (False,'HTTP 200; unexpected native JSON shape'))
         self.assertEqual(arm.health_summary(b'{"private_field":"secret"}\nABC'),
                          (False,'invalid HTTP status framing'))
+
+    def test_synthetic_native_stages_are_fixed_and_redacted(self):
+        lines=[
+            b'Starting nginx...',
+            b'Starting RAGFlow go server...',
+            b'2026-12-20T01:00:00.000Z\tfatal\tcmd/ragflow_server.go:530\tFailed to initialize doc engine\t{"error":"SECRET-NATIVE"}',
+            b'RAGFlow go server exited with code 1. Restarting in 1 second...',
+            b'2026-12-20T01:00:01.000Z\twarn\tcmd/ragflow_server.go:123\tnoise\t{"error":"Failed to initialize Kvrocks"}',
+            b'unknown raw string SECRET-FIXTURE',
+            b'Attempt to start RAGFlow go server...',
+            b'2026-12-20T01:00:02.000Z\tfatal\tapi/server.go:77\tFailed to initialize tokenizer\t{"error":"SECRET-AGAIN"}',
+        ]
+        self.assertEqual(arm.safe_native_stages(lines), ('nginx_starting','native_api_starting',
+             'doc_engine_init_failed','native_api_exit_1','native_api_attempt','tokenizer_init_failed'))
+
+    def test_bounded_private_stage_stream_discards_unknown_and_fragments(self):
+        command=('import sys; '
+                 'sys.stdout.buffer.write(b"starting fake SECRET\\n" + b"x"*8200 + b"\\n" + '
+                 'b"Starting nginx...\\n" + b"Starting RAGFlow go server...")')
+        self.assertEqual(arm.bounded_owned_stage_probe([sys.executable,'-c',command],
+                            ROOT,{'PATH':os.defpath}),('nginx_starting',))
+        self.assertEqual(len(arm.safe_native_stages([b'Starting nginx...',b'Starting RAGFlow go server...']*200)),12)
