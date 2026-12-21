@@ -69,3 +69,17 @@ are not changed by this helper.
 ## Opt-in native ARM64 empty startup smoke
 
 The separate manually dispatched public Linux ARM64 Actions workflow runs one isolated, throwaway RAGFlow stack, including all five supporting services. It checks their unauthenticated native health response and then removes only the fixture's own resources. It pulls exact public registry digests, uses fresh temporary backend credentials and mounts no source data. No live notes, retained data, production credentials, deployment or rollback is tested. The job fails closed if capacity, image identity, isolation or native readiness is not established.
+
+### Owner-local staging policy boundary
+
+`ragbridge.staging_broker` is a local policy component, not an installed service
+or a transport. It only accepts a separately authenticated owner attestation,
+a fixed private-dataset creation name, an excluded incumbent set, the pin for
+exactly 22 source digests, and a bounded local growth allowance. Creation and
+each seed upload have a durable intent before native mutation. An unknown
+response holds the session and is never retried across restart. A seed row is
+only accepted after its original bytes are independently read back and its
+native parser reports a positive chunk count. No delete, prune, selector, or
+general-purpose HTTP capability is exposed. The protected native provider and
+production operator binding are separate; passing synthetic tests or deploying
+this policy alone does not register a broker or authorize a production write.
