@@ -83,3 +83,16 @@ native parser reports a positive chunk count. No delete, prune, selector, or
 general-purpose HTTP capability is exposed. The protected native provider and
 production operator binding are separate; passing synthetic tests or deploying
 this policy alone does not register a broker or authorize a production write.
+
+`staging_native_provider` and `staging_owner_exec` are typed adapters for an
+independently authenticated owner process, not an owner process themselves.
+The latter accepts only the approved private instance snapshot (full container
+ID, last start, internal network and no published ports), the exact owner UID,
+and per-operation receipts including the body hash. After create, any native
+dataset suffix also needs an independent receipt for the new returned UUID.
+Use the already approved same-container Docker exec adapter in the owning
+process; do not place the owner capability in process args, env, stdout or the
+caller's memory. If a compatible owner-side capability resolver is not already
+available, leave the transport unbound. An archived create intent, a fixture
+callback, a new generic API key, and an existing read-only launcher are not
+substitutes for that binding.
