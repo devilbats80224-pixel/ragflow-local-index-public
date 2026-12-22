@@ -96,3 +96,43 @@ caller's memory. If a compatible owner-side capability resolver is not already
 available, leave the transport unbound. An archived create intent, a fixture
 callback, a new generic API key, and an existing read-only launcher are not
 substitutes for that binding.
+
+### In-place refresh of an existing formal dataset
+
+The existing owner process can share one `formal_owner.EmbeddingGate` between
+its protected model-ingress handler, its ordinary query handler, and its
+single-source append controller. This is a code integration, not a capability
+issuer, installer, listener or command for enabling writes.
+
+- For ordinary search, call `query` with the query and the already reviewed
+  exact query/model/body predicate, not a permissive predicate. For a queued
+  model request, run `admit` when the approved relay accepts the body and
+  keep its returned closure in the local process. Execute it on the existing
+  worker only; a pending request from a closed scope must not be carried
+  forward. Reject when no invocation was admitted or a grant expired.
+- For native refresh, pass the original and current canonical digests, the
+  independently ordered events, the last accepted stored graph, and a live
+  full-generation check. The injected owner capability must attest the
+  existing instance, dataset, distinct reader/write-relay, full and
+  selected generation fingerprints, exact document predecessor, and new
+  source digest. It must grant a live exclusive lease covering only that
+  operation through the current private native transport. No caller-created
+  receipt or historic seed receipt authorizes a write.
+- The owner lease exposes `binding`, `valid(binding)`, `load_source(path)`,
+  `arm_source(source, digest, sealed_name, question)` and scoped `native`
+  adapters. Reuse the audited strict parse scope; arbitrary embedding content
+  is not acceptable. The native adapters privately resolve authorized access,
+  verify caller and provider identity, and offer the existing single-source
+  journaled append and parse. Setup, resolution, attestation and activation
+  belong to the already trusted local controller, not to an environment
+  setting, a presented prompt, or a pasted credential.
+- Keep the originally published selector while staging. Re-read the
+  original bytes and positive parser status and verify the scoped native
+  citation for each candidate. After all required events complete, apply the
+  generation/catalog and independent before/after citation checks, then switch
+  the same registered reader with exact rollback bytes and post-switch proof.
+  Scheduled reconciliation must not continue to treat every stored document
+  as active. Superseded IDs may remain stored but must never appear in the
+  current allowlist. Do not retry an ambiguous write, delete old originals,
+  enable the legacy pruner, or turn a generic socket error into a source-drift
+  receipt.
