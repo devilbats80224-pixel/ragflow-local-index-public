@@ -143,7 +143,7 @@ class ExistingRelayController:
         self._lock=Lock()
 
     def _held(self):
-        return (self._relay.stdin,self._relay.stdout)==self._pipes and all(
+        return self._relay.stdin is self._pipes[0] and self._relay.stdout is self._pipes[1] and all(
             hasattr(x,'closed') and not x.closed for x in self._pipes)
 
     def steady_pump(self):
@@ -158,11 +158,23 @@ class ExistingRelayController:
             if (not self._held() or active() is not True or not authorize_handoff(
                     expected=expected,observed=r['observed'],quiesced=r['quiesced'],rollback=r['rollback'])):
                 return {'status':'hold_relay_handoff','written':False}
+            def active_owner_scope():
+                try:
+                    return (self._held() and active() is True and self._observe()==r and
+                            authorize_handoff(expected=expected,observed=r['observed'],
+                                              quiesced=r['quiesced'],rollback=r['rollback']))
+                except (ValueError,OSError,TypeError,KeyError):
+                    return False
             def gated():
-                if not self._held() or active() is not True or self._observe()!=r or not authorize_handoff(
-                        expected=expected,observed=r['observed'],quiesced=r['quiesced'],rollback=r['rollback']):
+                if not active_owner_scope():
                     return {'status':'hold_relay_handoff','written':False}
-                return run_v3()
-            return owner_transaction(bridge=self._bridge,mounted_gate=self._gate,active=active,execute_v3=gated)
+                # Writer/lease providers must propagate this predicate to every
+                # native operation. An external grant alone is insufficient.
+                outcome=run_v3(active_owner_scope)
+                if not active_owner_scope():
+                    return {'status':'hold_native_readback_required','written':None}
+                return outcome
+            return owner_transaction(bridge=self._bridge,mounted_gate=self._gate,
+                                     active=active_owner_scope,execute_v3=gated)
         finally:
             self._lock.release()

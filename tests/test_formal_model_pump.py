@@ -108,10 +108,10 @@ class Tests(unittest.TestCase):
                     native_embed=self.act,observe_state=lambda:state)
         state['observed']['old_launcher_owned_teardown']=True
         self.assertEqual(controller.transition(expected=expected,active=self.active,
-              run_v3=lambda:execute.append('upload'))['status'],'hold_relay_handoff')
+              run_v3=lambda _:execute.append('upload'))['status'],'hold_relay_handoff')
         self.assertFalse(execute)
         state['observed']['old_launcher_owned_teardown']=False
-        def raises():
+        def raises(_):
             execute.append('entered')
             raise RuntimeError('isolated fixture')
         with self.assertRaises(RuntimeError):
@@ -120,3 +120,30 @@ class Tests(unittest.TestCase):
         self.assertEqual((relay.stdin,relay.stdout),pipes)
         self.assertFalse(any(p.closed for p in pipes))
         self.assertTrue(self.bridge.admission({'input':['old-query']}))
+
+    def test_pending_model_admission_rejected_after_pipe_and_identity_drift(self):
+        from io import StringIO
+        from types import SimpleNamespace
+        from ragbridge.formal_model_pump import ExistingRelayController
+        expected={key:char*64 for key,char in zip(
+            ('launcher','reader','relay','provider','model','generation'),'abcdef')}
+        state={'observed':{'bindings':expected,'old_launcher_owned_teardown':False,
+                           'old_launcher_restartable':True,'same_relay_single_owner':True,
+                           'same_controller_gate_attached':True},
+               'quiesced':{'active_uploads':0,'active_parses':0,'pending_model_requests':0,'reader_drained':True},
+               'rollback':{k:expected[k] for k in ('launcher','reader','relay','generation')}}
+        state['rollback']['independent_can_reacquire']=True
+        relay=SimpleNamespace(stdin=StringIO(),stdout=StringIO())
+        controller=ExistingRelayController(held_relay=relay,bridge=self.bridge,gate=self.gate,
+                    native_embed=self.act,observe_state=lambda:state)
+        def work(*lease):
+            pending=self.bridge.admission({'input':['approved-eight-exact-source']})
+            self.assertIsNotNone(pending)
+            relay.stdout=StringIO()
+            state['observed']['same_controller_gate_attached']=False
+            self.assertIsNone(pending(self.act))
+            self.assertFalse(self.calls)
+            if lease:self.assertFalse(lease[0]())
+            return 'held'
+        self.assertEqual(controller.transition(expected=expected,active=self.active,run_v3=work),
+                         {'status':'hold_native_readback_required','written':None})
