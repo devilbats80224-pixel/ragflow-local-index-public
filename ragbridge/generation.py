@@ -16,6 +16,45 @@ SHA=re.compile('[0-9a-f]{64}')
 class Hold(ValueError):
     pass
 
+def _flatten(manifest):
+    if type(manifest) is not dict or not 1<=len(manifest)<=256:
+        raise Hold('manifest shape')
+    out={}
+    for path,row in manifest.items():
+        if type(path) is not str:
+            raise Hold('path')
+        p=PurePosixPath(path)
+        if p.is_absolute() or str(p)!=path or '..' in p.parts or not path.endswith('.md'):
+            raise Hold('path')
+        if type(row) is not dict or set(row)!={'document','digest'}:
+            raise Hold('document shape')
+        id,digest=row['document'],row['digest']
+        if type(id) is not str or not ID.fullmatch(id) or id in out or type(digest) is not str or not SHA.fullmatch(digest):
+            raise Hold('document scope')
+        out[id]=digest
+    return out
+
+
+def reader_documents(active, retained, observed, parsed):
+    """Project a same-dataset active allowlist from independently pinned inputs.
+
+    The caller attests both manifests and fetches all actual original-byte digests
+    and IDs with completed ingestion and nonempty chunks from the same local
+    dataset. `retained` is the other authorized manifest (partially parsed staged
+    revision before promotion, or rollback revision after promotion). It is not
+    derived from whatever documents happen to be stored. Never retrieve without
+    the returned nonempty allowlist. This function does not switch the selector.
+    """
+    current,other=_flatten(active),_flatten(retained)
+    if any(current[k]!=other[k] for k in current.keys() & other.keys()):
+        raise Hold('conflicting pinned original')
+    expected=other|current
+    if type(observed) is not dict or observed!=expected:
+        raise Hold('native exact old/new original readback')
+    if type(parsed) not in (set,frozenset) or not current.keys()<=parsed<=expected.keys():
+        raise Hold('active documents not fully indexed')
+    return tuple(sorted(current))
+
 
 def verify(old, target, sources, observed):
     """Return the proposed generation fingerprint, or refuse strict preservation failures."""
@@ -23,22 +62,7 @@ def verify(old, target, sources, observed):
         raise Hold('manifest shape')
     if not old.keys()<=target.keys() or target.keys()!=sources.keys():
         raise Hold('source membership')
-    def flatten(manifest):
-        out={}
-        for path,row in manifest.items():
-            if type(path) is not str:
-                raise Hold('path')
-            p=PurePosixPath(path)
-            if p.is_absolute() or str(p)!=path or '..' in p.parts or not path.endswith('.md'):
-                raise Hold('path')
-            if type(row) is not dict or set(row)!={'document','digest'}:
-                raise Hold('document shape')
-            id,digest=row['document'],row['digest']
-            if type(id) is not str or not ID.fullmatch(id) or id in out or type(digest) is not str or not SHA.fullmatch(digest):
-                raise Hold('document scope')
-            out[id]=digest
-        return out
-    previous,current=flatten(old),flatten(target)
+    previous,current=_flatten(old),_flatten(target)
     union=previous|current
     if union!=observed or any(union[k]!=v for k,v in previous.items()):
         raise Hold('native exact old/new original readback')
