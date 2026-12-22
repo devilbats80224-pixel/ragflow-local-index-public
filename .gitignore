@@ -22,3 +22,4 @@
 !/ci/arm_native/kvrocks-entrypoint.sh
 !/ci/arm_native/service_conf.yaml.template
 !/tests/test_arm_native_empty.py
+!/tests/test_formal_owner.py
