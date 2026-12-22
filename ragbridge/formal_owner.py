@@ -3,6 +3,7 @@ from copy import deepcopy
 import hashlib
 import os
 from threading import Lock
+from time import monotonic, sleep
 
 from . import owner_append, transaction_step
 from .append_facade import ID, SHA
@@ -74,7 +75,7 @@ class EmbeddingGate:
 
     def advance(self, *, dataset, instance, reader, relay, account_uid, directory,
                 graph, bound, final, active, question, attest_events,
-                verify_completion, verify_final, capability):
+                verify_completion, verify_final, capability, parse_wait_seconds=15):
         """Stage an independently authorized revision on the *same* runtime.
 
         `capability` opens only a live, exclusive owner lease for the supplied
@@ -91,7 +92,8 @@ class EmbeddingGate:
             if (type(account_uid) is not int or account_uid!=os.getuid() or account_uid!=os.geteuid()
                     or type(dataset) is not str or not ID.fullmatch(dataset)
                     or not all(type(x) is str and SHA.fullmatch(x) for x in (instance,reader,relay))
-                    or reader==relay or type(graph) is not dict or graph.keys()!=active.keys()
+                    or reader==relay or type(parse_wait_seconds) is not int or not 1<=parse_wait_seconds<=90
+                    or type(graph) is not dict or graph.keys()!=active.keys()
                     or any(type(i) is not str or not ID.fullmatch(i) for i in graph.values())
                     or len(set(graph.values()))!=len(graph)
                     or type(question) is not str or not 2<=len(question)<=240 or not question.isprintable()):
@@ -143,11 +145,25 @@ class EmbeddingGate:
                 self._set(lambda data:lease.valid(binding.copy()) is True and predicate(data) is True)
                 try:
                     native=lease.native
-                    return owner_append.advance(directory,active,target,account_uid=account_uid,
-                        dataset=dataset,old_id=graph[path],question=question,load_source=load_source,
-                        authorization=checked(native.authorization),connect=checked(native.connect),
-                        indexed_citation=checked(native.indexed_citation),catalog=checked(native.catalog),
-                        retrieve=checked(native.retrieve),original=checked(native.original))
+                    # Native POST /chunks schedules work. Keep this exact
+                    # embedding scope open while polling its durable journal.
+                    # Never repeat unknown writes: only await_parse resumes.
+                    deadline=monotonic()+parse_wait_seconds
+                    while still_bound():
+                        result=owner_append.advance(directory,active,target,account_uid=account_uid,
+                            dataset=dataset,old_id=graph[path],question=question,load_source=load_source,
+                            authorization=checked(native.authorization),connect=checked(native.connect),
+                            indexed_citation=checked(native.indexed_citation),catalog=checked(native.catalog),
+                            retrieve=checked(native.retrieve),original=checked(native.original))
+                        if result['status']!='await_parse':
+                            return result
+                        room=deadline-monotonic()
+                        if room<=0:
+                            return result
+                        sleep(min(0.25,room))
+                        if monotonic()>=deadline:
+                            return result
+                    return held
                 finally:
                     self._set(None)
         except (AttributeError,OSError,ValueError,TypeError,KeyError,RuntimeError):
