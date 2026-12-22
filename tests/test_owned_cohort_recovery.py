@@ -103,7 +103,11 @@ class StreamOwnedStart(unittest.TestCase):
   for role in self.roles:
    self.assertEqual(self.s.start(self.pins[role]["id"],lambda:self.invoke(role)),role)
   self.assertTrue(self.s.ready({"native":22},lambda p:p=={"native":22}))
-  self.assertEqual(self.receipts,["intent"]+[x for role in self.roles for x in ("intent-"+role,"readback-"+role)]+["ready"])
+  self.assertEqual(self.receipts[-1],"attested")
+  with self.assertRaises(ValueError):self.s.published({"native":22},lambda p:False)
+  self.assertEqual(self.receipts[-1],"attested")
+  self.assertTrue(self.s.published({"native":22},lambda p:p=={"native":22}))
+  self.assertEqual(self.receipts,["intent"]+[x for role in self.roles for x in ("intent-"+role,"readback-"+role)]+["attested","published"])
  def test_foreign_instance_or_ambiguous_start_holds_no_stop(self):
   first=self.roles[0];other=self.roles[3]
   def drift():

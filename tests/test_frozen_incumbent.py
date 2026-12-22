@@ -78,3 +78,24 @@ class StartupRouteTest(unittest.TestCase):
         def bad(child):raise RuntimeError("bad handshake")
         with self.assertRaises(RuntimeError):slot.attach(lambda:c,bad)
         self.assertIs(slot.child,c);self.assertEqual(held,[c]);self.assertTrue(slot.held)
+
+    def test_pinned_docker_wrong_context_or_changed_socket_never_spawns(self):
+        from ragbridge.frozen_incumbent import PinnedDockerInvocation
+        calls=[];valid=[True];prefix=["/usr/local/bin/docker","--host","unix:///verified.sock"]
+        class Fake:
+            def Popen(self,argv,**kw):calls.append((argv,kw));return True
+        inv=PinnedDockerInvocation(prefix,lambda:valid[0],subprocess_api=Fake())
+        with self.assertRaises(ValueError):inv.popen([prefix[0],"start","-ai","exact"])
+        with self.assertRaises(ValueError):inv.popen(prefix+["--context","foreign","start","exact"])
+        valid[0]=False
+        with self.assertRaises(ValueError):inv.popen(prefix+["start","-ai","exact"])
+        self.assertEqual(calls,[])
+        valid[0]=True; self.assertTrue(inv.popen(prefix+["start","-ai","exact"]))
+        self.assertEqual(calls[0][1]["env"],{})
+
+    def test_dirty_head_equivalent_or_replaced_module_denies_before_use(self):
+        from ragbridge.frozen_incumbent import verify_reviewed_sources
+        expected={"ragbridge/a.py":b"reviewed"};live=expected.copy()
+        self.assertTrue(verify_reviewed_sources(expected,live,head_match=True,clean=True))
+        for args in ((expected,live,True,False),(expected,{"ragbridge/a.py":b"changed"},True,True),(expected,live,False,True),(expected,live|{"ragbridge/shadow.py":b"extra"},True,True)):
+            with self.assertRaises(ValueError):verify_reviewed_sources(args[0],args[1],head_match=args[2],clean=args[3])

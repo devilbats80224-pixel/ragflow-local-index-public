@@ -143,7 +143,7 @@ class OwnedStartSession:
     """
     def __init__(self,pins,observed,stopped,*,authorize,receipt_out):
         self.pins=deepcopy(validate_cohort_pins(pins));self.observed=observed;self.authorize=authorize
-        self.receipt_out=receipt_out;self.started={};self.held=False;self.attempted=None
+        self.receipt_out=receipt_out;self.started={};self.held=False;self.attempted=None;self.attested=False;self.available=False
         self.initial=deepcopy(_rows(stopped,self.pins))
         _need(all(r['state']=='stopped' for r in self.initial.values()))
         self.check();_need(_hash(receipt_out('intent',{'initial':self.initial})))
@@ -180,5 +180,11 @@ class OwnedStartSession:
     def ready(self,proof,independent_verify):
         _need(len(self.started)==len(ROLES));self.check()
         _need(callable(independent_verify) and independent_verify(proof) is True)
-        self.check();_need(_hash(self.receipt_out('ready',{'running':self.started.copy(),'reader':proof})))
-        return True
+        self.check();_need(_hash(self.receipt_out('attested',{'running':self.started.copy(),'reader':proof,'published':False})))
+        self.attested=True;return True
+
+    def published(self,proof,verify_ordinary):
+        _need(self.attested and not self.available);self.check()
+        _need(callable(verify_ordinary) and verify_ordinary(proof) is True)
+        self.check();_need(_hash(self.receipt_out('published',{'running':self.started.copy(),'reader':proof,'published':True})))
+        self.available=True;return True

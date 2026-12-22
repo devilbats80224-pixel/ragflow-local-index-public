@@ -89,7 +89,7 @@ class BootReceipts:
 
     def _create(self,name):
         import os
-        if name not in ("intent.json","events.jsonl","model.log","ready.json"):
+        if name not in ("intent.json","events.jsonl","model.log","attested.json","published.json","ready.json"):
             raise ValueError("unexpected receipt name")
         directory=self._dir()
         try:
@@ -145,6 +145,8 @@ class BootQueryGate:
             return result
         finally:
             with self._lock:self._pending=None;self._consumed=False
+    def revoke(self):
+        with self._lock:self._published=False;self._pending=None;self._consumed=False
     def publish(self,verify):
         with self._lock:
             if self._published or self._pending is not None:
@@ -169,3 +171,39 @@ class RelayChildHold:
             try:self._hold(self.child)
             except Exception:pass # exact child retained even if receipt sink fails
             raise
+
+
+class PinnedDockerInvocation:
+    """Only exact previously verified executable/socket; no ambient Docker context."""
+    def __init__(self,prefix,verify,*,subprocess_api=None):
+        import subprocess
+        if len(prefix)!=3 or prefix[1]!='--host' or not prefix[2].startswith('unix:///') or not prefix[0].startswith('/'):
+            raise ValueError("exact local Docker host pin required")
+        self.prefix=tuple(prefix);self.verify=verify;self.api=subprocess_api or subprocess
+    def argv(self,args):
+        if self.verify() is not True or tuple(args[:3])!=self.prefix or len(args)<4 or any(
+                item in ('--host','-H','--context','-c') or item.startswith(('--host=','--context='))
+                for item in args[3:4]):
+            raise ValueError("Docker host identity/context drift")
+        # Docker flags before the subcommand cannot be supplied except the pinned --host.
+        if args[3] not in ('run','inspect','network','start','stop'):
+            raise ValueError("unscoped Docker command")
+        return list(args)
+    def popen(self,args,**kw):
+        if 'env' in kw:raise ValueError("ambient Docker env rejected")
+        return self.api.Popen(self.argv(args),env={},**kw)
+    def check_output(self,args,**kw):
+        if 'env' in kw:raise ValueError("ambient Docker env rejected")
+        result=self.api.check_output(self.argv(args),env={},**kw);self.argv(args);return result
+    def run(self,args,**kw):
+        if 'env' in kw:raise ValueError("ambient Docker env rejected")
+        result=self.api.run(self.argv(args),env={},**kw);self.argv(args);return result
+
+
+def verify_reviewed_sources(expected,live,*,head_match,clean):
+    """Exact source bytes and inventory, not HEAD identity alone."""
+    if head_match is not True or clean is not True or not expected or set(expected)!=set(live):
+        raise ValueError("reviewed source inventory or commit changed")
+    if any(type(raw) is not bytes or type(live[name]) is not bytes or raw!=live[name] for name,raw in expected.items()):
+        raise ValueError("reviewed module bytes changed")
+    return True
