@@ -85,3 +85,38 @@ class Recovery(unittest.TestCase):
         phases=[phase for _,phase in self.receipts]
         want=['intent']+[phase+'-'+role for role in ROLES for phase in ('intent','readback')]+['ready']
         self.assertEqual(phases,want)
+
+
+class StreamOwnedStart(unittest.TestCase):
+ def setUp(self):
+  from ragbridge.owned_cohort_recovery import ROLES,OwnedStartSession
+  self.roles=ROLES
+  self.pins={r:{k:format(i+1,"064x") for k in ("id","image","mount","network","config")} for i,r in enumerate(ROLES)}
+  self.rows={r:p|{"state":"stopped","instance":None} for r,p in self.pins.items()};self.receipts=[];self.allow=True
+  self.s=OwnedStartSession(self.pins,self.observe,self.observe(),authorize=lambda:self.allow,receipt_out=self.receipt)
+ def receipt(self,phase,body):
+  self.receipts.append(phase);return "a"*64
+ def observe(self):return {r:dict(v) for r,v in self.rows.items()}
+ def invoke(self,role):
+  self.rows[role]=self.pins[role]|{"state":"running","instance":"e"*64};return role
+ def test_seven_ordered_exact_starts_with_durable_receipt(self):
+  for role in self.roles:
+   self.assertEqual(self.s.start(self.pins[role]["id"],lambda:self.invoke(role)),role)
+  self.assertTrue(self.s.ready({"native":22},lambda p:p=={"native":22}))
+  self.assertEqual(self.receipts,["intent"]+[x for role in self.roles for x in ("intent-"+role,"readback-"+role)]+["ready"])
+ def test_foreign_instance_or_ambiguous_start_holds_no_stop(self):
+  first=self.roles[0];other=self.roles[3]
+  def drift():
+   self.invoke(first);self.invoke(other)
+  with self.assertRaises(ValueError):self.s.start(self.pins[first]["id"],drift)
+  self.assertTrue(self.s.held);self.assertEqual(self.receipts,["intent","intent-"+first,"hold"])
+  self.assertEqual(self.rows[other]["state"],"running")
+  self.assertEqual(self.s.started,{});self.assertEqual(self.s.attempted,first)
+
+ def test_duplicate_and_invalid_ids_rejected_before_any_intent(self):
+  from ragbridge.owned_cohort_recovery import OwnedStartSession
+  for change in (self.pins[self.roles[0]]["id"],"bad"):
+   pins={r:dict(v) for r,v in self.pins.items()};pins[self.roles[1]]["id"]=change
+   rows={r:p|{"state":"stopped","instance":None} for r,p in pins.items()};prior=list(self.receipts)
+   with self.assertRaises(ValueError):OwnedStartSession(pins,lambda:rows,rows,authorize=lambda:True,receipt_out=self.receipt)
+   self.assertEqual(prior,self.receipts)

@@ -22,6 +22,13 @@ def _need(ok):
 def _hash(s):return type(s) is str and HASH.fullmatch(s) is not None
 
 
+def validate_cohort_pins(cohort):
+    _need(type(cohort) is dict and set(cohort)==set(ROLES)
+          and all(type(r) is dict and set(r)==set(FP) and all(_hash(r[k]) for k in FP) for r in cohort.values()))
+    _need(len({r['id'] for r in cohort.values()})==len(ROLES))
+    return cohort
+
+
 def _rows(snapshot, expected):
     _need(type(snapshot) is dict and set(snapshot)==set(ROLES))
     for role,row in snapshot.items():
@@ -64,8 +71,7 @@ def restore(*, pins, observed, stopped_receipt, trusted_lease, authenticate, run
     _need(type(expected) is dict and set(expected)=={'roles','graph','entry','model','selector','old_queries','boot'})
     _need(all(_hash(expected[k]) for k in ('graph','entry','model','selector','old_queries','boot')))
     cohort=expected['roles']
-    _need(set(cohort)==set(ROLES) and all(set(r)==set(FP) and all(_hash(r[k]) for k in FP) for r in cohort.values()))
-    _need(len({r['id'] for r in cohort.values()})==len(ROLES))
+    validate_cohort_pins(cohort)
     initial=deepcopy(_rows(stopped_receipt,cohort))
     _need(all(r['state']=='stopped' for r in initial.values())
           and authenticate(trusted_lease,expected,initial) is True
@@ -127,3 +133,52 @@ def restore(*, pins, observed, stopped_receipt, trusted_lease, authenticate, run
             receipt_out('hold',journal_state|{'started':owned})
         except (ValueError,OSError,RuntimeError):pass
         return {'status':'hold_recovery_owned_subset','write_enabled':False,'rollback_required':True}
+
+
+class OwnedStartSession:
+    """Single exact existing-cohort boot for a legacy stream-owning reader.
+
+    The legacy caller owns its model/relay streams. No stop primitive is
+    exposed here; an ambiguous start is held for independent observation.
+    """
+    def __init__(self,pins,observed,stopped,*,authorize,receipt_out):
+        self.pins=deepcopy(validate_cohort_pins(pins));self.observed=observed;self.authorize=authorize
+        self.receipt_out=receipt_out;self.started={};self.held=False;self.attempted=None
+        self.initial=deepcopy(_rows(stopped,self.pins))
+        _need(all(r['state']=='stopped' for r in self.initial.values()))
+        self.check();_need(_hash(receipt_out('intent',{'initial':self.initial})))
+
+    def check(self,started=None):
+        _need(self.authorize() is True and not self.held)
+        expected=self.started if started is None else started
+        rows=_rows(self.observed(),self.pins)
+        _need(all((rows[r]['state'],rows[r]['instance'])==(('running',expected[r]) if r in expected else ('stopped',None)) for r in ROLES))
+        return rows
+
+    def start(self,cid,invoke):
+        role=ROLES[len(self.started)] if len(self.started)<len(ROLES) else None
+        _need(role is not None and cid==self.pins[role]['id'] and callable(invoke))
+        try:
+            self.check();_need(_hash(self.receipt_out('intent-'+role,{'started':self.started.copy(),'role':role})))
+            self.check(); self.attempted=role; result=invoke()
+            row=_rows(self.observed(),self.pins)[role]
+            _need(row['state']=='running' and _hash(row['instance']))
+            provisional=self.started|{role:row['instance']}
+            self.check(provisional)
+            _need(_hash(self.receipt_out('readback-'+role,{'started':provisional,'observation':row})))
+            self.started=provisional;self.attempted=None;self.check()
+            return result
+        except BaseException:
+            self.hold();raise
+
+    def hold(self):
+        if not self.held:
+            self.held=True
+            try:self.receipt_out('hold',{'started':self.started.copy(),'ambiguous_role':self.attempted,'write_enabled':False})
+            except Exception:pass
+
+    def ready(self,proof,independent_verify):
+        _need(len(self.started)==len(ROLES));self.check()
+        _need(callable(independent_verify) and independent_verify(proof) is True)
+        self.check();_need(_hash(self.receipt_out('ready',{'running':self.started.copy(),'reader':proof})))
+        return True
