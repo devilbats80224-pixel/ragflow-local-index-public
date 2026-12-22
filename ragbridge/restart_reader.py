@@ -92,3 +92,91 @@ def authorized_stops(lease, expected_lease_sha, observed, *, boot_sha):
             record['boot_sha']!=boot_sha or _cohort(record['owned'],'running')!=_cohort(observed,'running')):
         raise s.Stop('cleanup would stop nonowned or replaced components')
     return tuple(x['role'] for x in record['owned'])
+
+
+def attach_running_reader(pins, active, retained, *, dataset, endpoint, observe,
+                          owner_reader, verify_witnesses):
+    """Open an owner-read attachment to exact already-running stock, never bootstrap.
+
+    The endpoint fingerprint must describe the existing private owner's route,
+    not a newly opened socket. A trusted controller supplies the authenticated
+    read session, current instance metadata and independent citation witnesses.
+    This does not restart containers, acquire write capability or replace a route.
+    """
+    from copy import deepcopy
+    from secrets import token_hex
+
+    from .append_facade import ID
+    from .generation import read_native_projection
+    from .sequence import digest
+
+    expected=deepcopy(_cohort(pins,'running'))
+    active,retained=deepcopy(active),deepcopy(retained)
+    if type(dataset) is not str or not ID.fullmatch(dataset) or not p._hash(endpoint):
+        raise s.Stop('same dataset and owner endpoint binding required')
+    scope={'permission':'read_only','dataset':dataset,'endpoint':endpoint,
+           'runtime':digest(expected),'active_generation':digest(active),
+           'retained_generation':digest(retained)}
+
+    def same_runtime():
+        if _cohort(observe(),'running')!=expected:
+            raise s.Stop('current stock instance changed')
+
+    def read(question=None, expected_document=None, expected_ids=None):
+        if question is not None and (type(question) is not str or not 2<=len(question)<=240
+                                     or not question.isprintable() or question.strip()!=question):
+            raise s.Stop('exact bounded read query required')
+        same_runtime()
+        nonce=token_hex(32)
+        request=scope|{'nonce':nonce}
+        try:
+            with owner_reader(request.copy()) as native:
+                if native.binding!=request or native.valid(request.copy()) is not True:
+                    raise s.Stop('current owner read capability missing')
+                # On restart, fetch and verify native old originals. A historical
+                # run receipt, current editable source files, and guessed IDs are
+                # not substitutes for the authenticated stored generation.
+                ids=(read_native_projection(active,retained,native.list_documents,native.original)
+                     if expected_ids is None else expected_ids)
+                if len(ids)!=22:
+                    raise s.Stop('exact 22 active original sources required')
+                if question is None:
+                    if native.valid(request.copy()) is not True:
+                        raise s.Stop('owner read capability expired')
+                    same_runtime()
+                    return ids
+                if expected_document is not None and expected_document not in ids:
+                    raise s.Stop('witness not in old active generation')
+                reply=native.retrieve(question,ids,nonce)
+                if (type(reply) is not dict or set(reply)!={'request','hits'} or reply['request']!=nonce
+                        or type(reply['hits']) is not list or len(reply['hits'])>20):
+                    raise s.Stop('fresh native readback missing')
+                seen=set()
+                for citation in reply['hits']:
+                    if (type(citation) is not dict or set(citation)!={'dataset','document_id','chunk_id'}
+                            or citation['dataset']!=dataset or type(citation['document_id']) is not str
+                            or citation['document_id'] not in ids or type(citation['chunk_id']) is not str
+                            or not 1<=len(citation['chunk_id'])<=128 or citation['chunk_id'] in seen):
+                        raise s.Stop('foreign native citation')
+                    seen.add(citation['chunk_id'])
+                if expected_document is not None and not any(
+                        hit['document_id']==expected_document for hit in reply['hits']):
+                    raise s.Stop('fresh exact predecessor citation missing')
+                if native.valid(request.copy()) is not True:
+                    raise s.Stop('owner read capability expired')
+                same_runtime()
+                return reply['hits']
+        except (AttributeError,KeyError,OSError,RuntimeError,TypeError) as err:
+            raise s.Stop('same-runtime owner read attachment failed') from err
+
+    witnesses=verify_witnesses()
+    if (type(witnesses) is not dict or len(witnesses)!=2 or
+            any(type(doc) is not str or not ID.fullmatch(doc) for doc in witnesses.values()) or
+            len(set(witnesses.values()))!=2):
+        raise s.Stop('two distinct independently verified citations required')
+    ids=read()
+    for question,doc in witnesses.items():
+        if type(doc) is not str or doc not in ids:
+            raise s.Stop('witness not in old active generation')
+        read(question,doc,ids)
+    return lambda question: read(question,expected_ids=ids)

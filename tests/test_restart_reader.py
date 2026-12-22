@@ -48,3 +48,75 @@ class StopOwnership(unittest.TestCase):
  def test_mismatched_start_receipt_denied(self):
   with self.assertRaises(ValueError):
    r.seal_stop_lease(self.rows,self.live,boot_sha=self.boot,just_started={})
+
+
+class RunningReadAttachment(unittest.TestCase):
+ def setUp(self):
+  from contextlib import contextmanager
+  from hashlib import sha256
+  from types import SimpleNamespace
+  self.rows=[row(role,'running')|{'instance':f'{i:064x}'} for i,role in enumerate(('app',)+r.ROLES,1)]
+  self.live=list(self.rows)
+  self.dataset='a'*32
+  self.endpoint='f'*64
+  self.old={f'{i}.md':{'document':f'{i+1:032x}','digest':sha256(f'old-{i}'.encode()).hexdigest()}
+            for i in range(22)}
+  self.current=dict(self.old)
+  for i in range(8):
+   self.current[f'{i}.md']={'document':f'{i+23:032x}','digest':sha256(f'new-{i}'.encode()).hexdigest()}
+  self.data={f'{i+1:032x}':f'old-{i}'.encode() for i in range(22)}
+  self.data.update({f'{i+23:032x}':f'new-{i}'.encode() for i in range(8)})
+  self.witnesses={'first citation':self.old['0.md']['document'],
+                  'second citation':self.old['1.md']['document']}
+  self.retrieval=[]
+  self.seen_leases=[]
+  self.accept=True
+  self.stale=False
+  self.outside=False
+  def retrieve(question,ids,nonce):
+   self.retrieval.append((question,ids,nonce))
+   hit=self.current['0.md']['document'] if self.outside else self.witnesses.get(question,ids[0])
+   return {'request':nonce if not self.stale else 'a'*64,
+           'hits':[{'dataset':self.dataset,'document_id':hit,'chunk_id':'checked'}]}
+  @contextmanager
+  def owner(request):
+   self.seen_leases.append(request)
+   yield SimpleNamespace(binding=request,valid=lambda b:self.accept and b==request,
+      list_documents=lambda:[{'id':d,'ingestion_status':'COMPLETED','chunk_count':1} for d in self.data],
+      original=self.data.__getitem__,retrieve=retrieve)
+  self.owner=owner
+
+ def attach(self):
+  return r.attach_running_reader(self.rows,self.old,self.current,dataset=self.dataset,
+     endpoint=self.endpoint,observe=lambda:self.live,owner_reader=self.owner,
+     verify_witnesses=lambda:self.witnesses)
+
+ def test_attach_already_running_app_allows_only_old_authenticated_22_ids(self):
+  reader=self.attach()
+  self.assertEqual(len(self.retrieval),2)
+  self.assertNotEqual(self.retrieval[0][2],self.retrieval[1][2])
+  self.assertTrue(all(x['permission']=='read_only' and x['endpoint']==self.endpoint
+                      for x in self.seen_leases))
+  hits=reader('first citation')
+  self.assertEqual(hits[0]['document_id'],self.old['0.md']['document'])
+  self.assertEqual(set(self.retrieval[-1][1]),{x['document'] for x in self.old.values()})
+  self.assertEqual(len(self.data),30)
+
+ def test_changed_app_or_invalid_witness_cannot_produce_reader(self):
+  self.live=[dict(self.rows[0],instance='d'*64),*self.rows[1:]]
+  with self.assertRaises(ValueError):self.attach()
+  self.assertEqual(self.seen_leases,[])
+  self.live=list(self.rows)
+  self.stale=True
+  with self.assertRaises(ValueError):self.attach()
+  self.stale=False
+  self.outside=True
+  with self.assertRaises(ValueError):self.attach()
+
+ def test_live_owner_access_loss_or_app_replacement_blocks_returned_reader(self):
+  reader=self.attach()
+  self.accept=False
+  with self.assertRaises(ValueError):reader('first citation')
+  self.accept=True
+  self.live=[dict(self.rows[0],instance='d'*64),*self.rows[1:]]
+  with self.assertRaises(ValueError):reader('first citation')
