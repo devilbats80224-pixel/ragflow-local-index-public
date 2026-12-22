@@ -150,7 +150,7 @@ class ExistingRelayController:
         if not self._held():raise ValueError('existing pipe displaced')
         model_pump(self._relay,bridge=self._bridge,native_embed=self._embed)
 
-    def transition(self,*,expected,active,run_v3,verify_claim=lambda _:False):
+    def transition(self,*,expected,active,run_v3,verify_claim=lambda _:False,record_hold=None):
         if not self._lock.acquire(blocking=False):
             return {'status':'hold_existing_maintenance','written':False}
         try:
@@ -160,6 +160,7 @@ class ExistingRelayController:
                 return {'status':'hold_relay_handoff','written':False}
             lock=Lock()
             owned_job=None
+            last_native=None
             def active_owner_scope():
                 try:
                     if not self._held() or active() is not True:return False
@@ -182,6 +183,16 @@ class ExistingRelayController:
                 except (ValueError,OSError,TypeError,KeyError):
                     return False
 
+            class OwnedGate:
+                def __call__(self):
+                    return active_owner_scope()
+                def native_attempt(self):
+                    nonlocal last_native
+                    if not active_owner_scope():
+                        raise ValueError('native attempt scope lost')
+                    with lock:
+                        if owned_job is None:raise ValueError('native attempt scope detached')
+                        last_native=owned_job.copy()
             @contextmanager
             def take_owned(claim):
                 nonlocal owned_job
@@ -195,7 +206,7 @@ class ExistingRelayController:
                     owned_job=claim.copy()
                 try:
                     if not active_owner_scope():raise ValueError('native I/O scope changed before request')
-                    yield active_owner_scope
+                    yield OwnedGate()
                     if not active_owner_scope():raise ValueError('native I/O scope changed during request')
                 finally:
                     with lock:
@@ -205,9 +216,24 @@ class ExistingRelayController:
                     return {'status':'hold_relay_handoff','written':False}
                 # Writer/lease providers must propagate this predicate to every
                 # native operation. An external grant alone is insufficient.
-                outcome=run_v3(active_owner_scope,take_owned)
+                def hold():
+                    receipt=None
+                    if last_native is not None and callable(record_hold):
+                        try:
+                            receipt=record_hold({'status':'hold_native_readback_required','written':None,
+                                                'no_retry':True,'job':last_native.copy(),
+                                                'bindings':deepcopy(expected)})
+                        except (ValueError,RuntimeError,OSError):pass
+                    return {'status':'hold_native_readback_required','written':None,
+                            'receipt':receipt if type(receipt) is str and SHA.fullmatch(receipt) else None}
+                try:
+                    outcome=run_v3(active_owner_scope,take_owned)
+                except (ValueError,OSError,RuntimeError):
+                    if last_native is not None:
+                        return hold()
+                    raise
                 if not active_owner_scope():
-                    return {'status':'hold_native_readback_required','written':None}
+                    return hold()
                 return outcome
             return owner_transaction(bridge=self._bridge,mounted_gate=self._gate,
                                      active=active_owner_scope,execute_v3=gated)

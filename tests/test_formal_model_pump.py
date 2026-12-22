@@ -146,7 +146,7 @@ class Tests(unittest.TestCase):
             if lease:self.assertFalse(lease[0]())
             return 'held'
         self.assertEqual(controller.transition(expected=expected,active=self.active,run_v3=work),
-                         {'status':'hold_native_readback_required','written':None})
+                         {'status':'hold_native_readback_required','written':None,'receipt':None})
 
     def test_own_native_counters_advance_foreign_race_refuses(self):
         from io import StringIO
@@ -197,3 +197,35 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             controller.transition(expected=pins,active=self.active,run_v3=foreign,verify_claim=known)
         self.assertEqual(self.calls,[target])
+
+    def test_actual_native_attempt_then_drift_writes_typed_hold_receipt(self):
+        from io import StringIO
+        from types import SimpleNamespace
+        from ragbridge.formal_model_pump import ExistingRelayController
+        pins={k:c*64 for k,c in zip(('launcher','reader','relay','provider','model','generation'),'abcdef')}
+        state={'observed':{'bindings':pins,'old_launcher_owned_teardown':False,
+                           'old_launcher_restartable':True,'same_relay_single_owner':True,
+                           'same_controller_gate_attached':True},
+               'quiesced':{'active_uploads':0,'active_parses':0,'pending_model_requests':0,'reader_drained':True},
+               'rollback':{k:pins[k] for k in ('launcher','reader','relay','generation')}}
+        state['rollback']['independent_can_reacquire']=True
+        relay=SimpleNamespace(stdin=StringIO(),stdout=StringIO())
+        controller=ExistingRelayController(held_relay=relay,bridge=self.bridge,gate=self.gate,
+                   native_embed=self.act,observe_state=lambda:state)
+        job={'kind':'upload','source':'a'*64,'lease':'b'*64}
+        sealed=[]
+        def receipt(doc):
+            sealed.append(doc)
+            return 'e'*64
+        attempts=[]
+        def work(active,own):
+            with own(job) as lease:
+                lease.native_attempt()
+                attempts.append('one simulated native upload')
+                state['observed']['same_controller_gate_attached']=False
+        result=controller.transition(expected=pins,active=self.active,run_v3=work,
+                         verify_claim=lambda c:c==job,record_hold=receipt)
+        self.assertEqual(result,{'status':'hold_native_readback_required','written':None,'receipt':'e'*64})
+        self.assertEqual(attempts,['one simulated native upload'])
+        self.assertEqual(sealed,[{'status':'hold_native_readback_required','written':None,
+                                  'no_retry':True,'job':job,'bindings':pins}])
