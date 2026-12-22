@@ -45,3 +45,32 @@ class TestGeneration(unittest.TestCase):
    self.assertFalse(supervisor.switch(root,pin,proof,lambda: False))
    self.assertEqual(pointer.read_bytes(),original)
    self.assertTrue(supervisor.switch(root,pin,proof,validate))
+
+class TestFormalReaderProjection(unittest.TestCase):
+ def test_selects_active_documents_before_and_after_same_dataset_update(self):
+  from ragbridge import generation
+  old={f'note-{i}.md':{'document':f'{i:032x}','digest':f'{i:064x}'} for i in range(1,23)}
+  target=dict(old)
+  for i in range(1,9):
+   target[f'note-{i}.md']={'document':f'{i+22:032x}','digest':f'{i+22:064x}'}
+  observed={r['document']:r['digest'] for r in [*old.values(),*target.values()]}
+  old_ids={r['document'] for r in old.values()}
+  new_ids={r['document'] for r in target.values()}
+  # The 8 originals may already be stored while only the old 22 can be searched.
+  self.assertEqual(set(generation.reader_documents(old, target, observed, old_ids)),old_ids)
+  self.assertEqual(set(generation.reader_documents(target, old, observed, set(observed))),new_ids)
+  self.assertEqual(len(old_ids & new_ids),14)
+  self.assertEqual(len(observed),30)
+  with self.assertRaises(Hold):
+   generation.reader_documents(target, old, observed, old_ids)
+
+ def test_refuses_unknown_missing_or_modified_stored_originals(self):
+  from ragbridge import generation
+  old={'source.md':{'document':'a'*32,'digest':'b'*64}}
+  new={'source.md':{'document':'c'*32,'digest':'d'*64}}
+  catalog={'a'*32:'b'*64,'c'*32:'d'*64}
+  for observed in [catalog|{'e'*32:'f'*64}, {'c'*32:'d'*64}, catalog|{'a'*32:'e'*64}]:
+   with self.subTest(observed=observed), self.assertRaises(Hold):
+    generation.reader_documents(new, old, observed, {'c'*32})
+  with self.assertRaises(Hold):
+   generation.reader_documents(new, {'source.md':{'document':'c'*32,'digest':'e'*64}}, catalog, {'c'*32})
