@@ -136,3 +136,41 @@ issuer, installer, listener or command for enabling writes.
   current allowlist. Do not retry an ambiguous write, delete old originals,
   enable the legacy pruner, or turn a generic socket error into a source-drift
   receipt.
+
+### Same-owner read-only maintenance window
+
+The formal maintenance runner is private controller code, not another MCP
+tool, URL, listener, dataset or alternate user-facing edition. The ordinary
+launcher must keep its existing query schema, socket custody checks, and
+canonical source guard. Never turn old maintenance citations into ordinary
+current-search results.
+
+1. Prepare a reviewed maintenance executable and a separately bootable read
+   rollback against *already running* stock. No bootstrap seed, stopped-App
+   requirement, or archive-only citation counts as a rollback recipe. Obtain
+   the existing local owner's fingerprints for launch label, current
+   registered command, endpoint, dataset, app and dependencies, and old 22
+   manifest. Both alternates must keep the exact same label, private endpoint,
+   runtime, dataset and old manifest. A direct connector able only to read
+   document originals cannot establish two fresh native citations.
+2. In the existing owner supervisor, independently verify the rollback recipe,
+   then call `same_owner_maintenance_plan` with the exact incumbent and
+   temporary read launcher bindings. No side effects are performed by
+   planning. If the deployed process only accepts ordinary MCP queries or its
+   original launcher is not bootable again, prepare the supported owner-local
+   CAS boot/backout operator before replacing it. Don't hot-patch a pinned
+   launcher, issue a new access grant, or call the historic seed.
+3. The authorized supervisor executes `run_same_owner_maintenance` with its
+   same-label CAS boot action, a live one-time authorization for the exact
+   plan, and a short bound (maximum 120 seconds). `reattach` invokes the
+   authenticated `attach_running_reader` on the preserved 22, verifying both
+   original bytes and two fresh same-endpoint citation witnesses. The
+   maintenance action receives a bounded query function only. It can never
+   append, parse, change permissions or start/stop the stock application and
+   its dependencies. The supervisor must itself hold the rollback watchdog
+   through process exit or lost connectivity; a Python callback's time or
+   exceptions do not replace a production watchdog.
+4. On return or failure, replace only the exact temporary registration with
+   the independently bootable same-endpoint read rollback, then verify
+   its real readback. Refuse to overwrite an externally changed registration.
+   The one-shot formal write grant remains separate and out of this mode.
