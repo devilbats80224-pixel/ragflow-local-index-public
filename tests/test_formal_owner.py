@@ -137,3 +137,139 @@ class FormalOwnerRuntime(unittest.TestCase):
             self.assertFalse(t.is_alive())
         self.gate.query('same query',lambda _:True,inside)
         self.assertEqual(answer,[None,payload])
+
+    def test_async_parse_can_embed_before_open_scope_ends(self):
+        @contextmanager
+        def capability(binding):
+            yield SimpleNamespace(binding=binding,valid=lambda b:b==binding,load_source=lambda p:self.raw,
+                arm_source=lambda *args:lambda _:True,
+                native=SimpleNamespace(**{k:lambda *a:None for k in
+                    ['authorization','connect','indexed_citation','catalog','retrieve','original']}))
+        phases=[]
+        def advance(*args,**kwargs):
+            phases.append('readback')
+            if len(phases)==1:
+                return {'status':'await_parse','switch':False}
+            self.assertEqual(self.gate.embed(self.payload(self.raw.decode()),lambda _:1),1)
+            return {'status':'verified_candidate_no_switch','switch':False}
+        with patch('ragbridge.formal_owner.owner_append.advance',side_effect=advance):
+            result=self.gate.advance(capability=capability,**self.request)
+        self.assertEqual(result,{'status':'verified_candidate_no_switch','switch':False})
+        self.assertEqual(len(phases),2)
+        self.assertIsNone(self.gate.embed(self.payload(self.raw.decode()),self.fail))
+
+    def test_eight_async_revisions_use_real_journal_and_keep_original_catalog(self):
+        from tempfile import TemporaryDirectory
+        from ragbridge import generation
+        import json
+        import re
+
+        ds=self.request['dataset']
+        prefix=f'/api/v1/datasets/{ds}'
+        ids={f'{i}.md':f'{i+1:032x}' for i in range(22)}
+        originals={key:('original '+key).encode() for key in ids}
+        inputs={key:('replacement '+key).encode() for key in list(ids)[:8]}
+        start={key:sh(value) for key,value in originals.items()}
+        full=start|{key:sh(value) for key,value in inputs.items()}
+        events=[(key,start[key],full[key]) for key in inputs]
+        catalog={doc:dict(original=originals[key],name=key,status='COMPLETED',count=1)
+                 for key,doc in ids.items()}
+        prior=dict(ids)
+        active=dict(start)
+        completed=set()
+        uploads,parses,embeddings=[],[],[]
+        initial=[dict(document=doc,digest=active[key]) for key,doc in ids.items()]
+        scope_denied=[]
+        pending={}
+
+        def rows():
+            for doc,raw in list(pending.items()):
+                invoked=self.gate.embed(self.payload(raw.decode()),lambda _:True)
+                if invoked is not True:
+                    scope_denied.append(doc)
+                    continue
+                embeddings.append(doc)
+                catalog[doc].update(status='COMPLETED',count=1)
+                pending.pop(doc)
+            return [{'id':doc,'name':v['name'],'ingestion_status':v['status'],'chunk_count':v['count']}
+                    for doc,v in catalog.items()]
+
+        def connect(host,port,timeout):
+            self.assertEqual((host,port),('127.0.0.1',80))
+            http=SimpleNamespace()
+            def request(method,route,payload,headers):
+                if method=='GET' and route==prefix+'/documents?page=1&page_size=100':
+                    records=rows()
+                    data=json.dumps({'code':0,'data':{'total':len(records),'docs':records}}).encode()
+                elif method=='GET' and route.startswith(prefix+'/documents/'):
+                    data=catalog[route.rsplit('/',1)[1]]['original']
+                elif method=='POST' and route==prefix+'/documents':
+                    fn=re.search(br'filename="([^"]+)"',payload).group(1).decode()
+                    name,raw=current[0]
+                    self.assertEqual(fn,name)
+                    self.assertIn(raw,payload)
+                    self.assertFalse(any(v['name']==fn for v in catalog.values()))
+                    doc=f'{len(catalog)+1:032x}'
+                    uploads.append(doc)
+                    catalog[doc]=dict(name=fn,original=raw,status='UNSTART',count=0)
+                    data=b'{"code":0,"data":[]}'
+                elif method=='POST' and route==prefix+'/chunks':
+                    doc,=json.loads(payload)['document_ids']
+                    self.assertEqual(doc,uploads[-1])
+                    self.assertNotIn(doc,parses)
+                    parses.append(doc)
+                    catalog[doc]['status']='RUNNING'
+                    pending[doc]=catalog[doc]['original']
+                    data=b'{"code":0,"data":null}'
+                else:
+                    self.fail('out-of-scope request')
+                http.getresponse=lambda:SimpleNamespace(status=200,read=lambda bound:data)
+            http.request=request
+            http.close=lambda:None
+            return http
+
+        current=[]
+        @contextmanager
+        def capability(binding):
+            key=binding['path']
+            raw=inputs[key]
+            name='sealed-increment-'+sh(key.encode()+b'\0'+sh(raw).encode())+'.md'
+            current[:]=[(name,raw)]
+            old=ids[key]
+            def pair():
+                return {'dataset':ds,'before':list(ids.values()),
+                        'after':[uploads[-1] if value==old else value for value in ids.values()]}
+            def retrieve(dataset,scope,question):
+                selected=old if old in scope else uploads[-1]
+                return [{'dataset':ds,'document':selected,'chunk':selected}]
+            yield SimpleNamespace(binding=binding,valid=lambda x:x==binding,load_source=lambda _:raw,
+               arm_source=lambda source,new,filename,query:lambda payload:payload==self.payload(source.decode()),
+               native=SimpleNamespace(authorization=lambda:{},connect=connect,catalog=pair,
+                    retrieve=retrieve,original=lambda _,doc:catalog[doc]['original'],
+                    indexed_citation=lambda doc,value:catalog[doc]['status']=='COMPLETED' and
+                       sh(catalog[doc]['original'])==value))
+
+        with TemporaryDirectory() as directory:
+            for key in inputs:
+                result=self.gate.advance(dataset=ds,instance=self.request['instance'],
+                    reader=self.request['reader'],relay=self.request['relay'],account_uid=os.getuid(),
+                    directory=Path(directory).resolve(),graph=ids,bound=start,active=active,final=full,
+                    question=self.request['question'],attest_events=lambda *_:events,
+                    verify_completion=lambda before,after,path,old,new:path in completed,
+                    verify_final=lambda proof:proof==digest(full),capability=capability)
+                self.assertEqual(result,{'status':'verified_candidate_no_switch','switch':False})
+                completed.add(key)
+                active[key]=full[key]
+                ids[key]=uploads[-1]
+
+        old={key:row for key,row in zip(prior,initial)}
+        new={key:dict(document=doc,digest=active[key]) for key,doc in ids.items()}
+        chosen=generation.read_native_projection(new,old,rows,lambda d:catalog[d]['original'])
+        self.assertEqual(len(catalog),30)
+        self.assertEqual(len(chosen),22)
+        self.assertEqual(set(chosen),set(ids.values()))
+        self.assertEqual(uploads,parses)
+        self.assertEqual(uploads,embeddings)
+        self.assertEqual(len(uploads),8)
+        self.assertEqual(scope_denied,[])
+        self.assertTrue(all(catalog[doc]['original']==originals[key] for key,doc in prior.items()))
