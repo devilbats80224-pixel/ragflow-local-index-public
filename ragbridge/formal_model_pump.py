@@ -150,7 +150,7 @@ class ExistingRelayController:
         if not self._held():raise ValueError('existing pipe displaced')
         model_pump(self._relay,bridge=self._bridge,native_embed=self._embed)
 
-    def transition(self,*,expected,active,run_v3):
+    def transition(self,*,expected,active,run_v3,verify_claim=lambda _:False):
         if not self._lock.acquire(blocking=False):
             return {'status':'hold_existing_maintenance','written':False}
         try:
@@ -158,19 +158,54 @@ class ExistingRelayController:
             if (not self._held() or active() is not True or not authorize_handoff(
                     expected=expected,observed=r['observed'],quiesced=r['quiesced'],rollback=r['rollback'])):
                 return {'status':'hold_relay_handoff','written':False}
+            lock=Lock()
+            owned_job=None
             def active_owner_scope():
                 try:
-                    return (self._held() and active() is True and self._observe()==r and
-                            authorize_handoff(expected=expected,observed=r['observed'],
-                                              quiesced=r['quiesced'],rollback=r['rollback']))
+                    if not self._held() or active() is not True:return False
+                    sample=self._observe()
+                    if sample['observed']!=r['observed'] or sample['rollback']!=r['rollback']:
+                        return False
+                    work=sample['quiesced']
+                    fields=('active_uploads','active_parses','pending_model_requests')
+                    if (set(work)!=set(fields)|{'reader_drained'} or work['reader_drained'] is not True
+                            or any(type(work[k]) is not int or not 0<=work[k]<=1 for k in fields)):
+                        return False
+                    inputs=tuple(work[k] for k in fields)
+                    with lock:
+                        own=deepcopy(owned_job)
+                    identified=sample.get('owned_job')
+                    if inputs==(0,0,0):return identified is None or (own is not None and identified==own)
+                    if own is None or identified!=own or verify_claim(own) is not True:return False
+                    if own['kind']=='upload':return inputs==(1,0,0)
+                    return inputs in ((0,1,0),(0,1,1),(0,0,1))
                 except (ValueError,OSError,TypeError,KeyError):
                     return False
+
+            @contextmanager
+            def take_owned(claim):
+                nonlocal owned_job
+                if (type(claim) is not dict or set(claim)!={'kind','source','lease'}
+                        or claim['kind'] not in ('upload','parse') or not SHA.fullmatch(claim['source'])
+                        or not SHA.fullmatch(claim['lease']) or verify_claim(claim) is not True
+                        or not active_owner_scope()):
+                    raise ValueError('independently bound own native I/O missing')
+                with lock:
+                    if owned_job is not None:raise ValueError('other own native I/O already active')
+                    owned_job=claim.copy()
+                try:
+                    if not active_owner_scope():raise ValueError('native I/O scope changed before request')
+                    yield active_owner_scope
+                    if not active_owner_scope():raise ValueError('native I/O scope changed during request')
+                finally:
+                    with lock:
+                        owned_job=None
             def gated():
                 if not active_owner_scope():
                     return {'status':'hold_relay_handoff','written':False}
                 # Writer/lease providers must propagate this predicate to every
                 # native operation. An external grant alone is insufficient.
-                outcome=run_v3(active_owner_scope)
+                outcome=run_v3(active_owner_scope,take_owned)
                 if not active_owner_scope():
                     return {'status':'hold_native_readback_required','written':None}
                 return outcome

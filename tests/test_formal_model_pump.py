@@ -108,10 +108,10 @@ class Tests(unittest.TestCase):
                     native_embed=self.act,observe_state=lambda:state)
         state['observed']['old_launcher_owned_teardown']=True
         self.assertEqual(controller.transition(expected=expected,active=self.active,
-              run_v3=lambda _:execute.append('upload'))['status'],'hold_relay_handoff')
+              run_v3=lambda *_:execute.append('upload'))['status'],'hold_relay_handoff')
         self.assertFalse(execute)
         state['observed']['old_launcher_owned_teardown']=False
-        def raises(_):
+        def raises(*_):
             execute.append('entered')
             raise RuntimeError('isolated fixture')
         with self.assertRaises(RuntimeError):
@@ -147,3 +147,53 @@ class Tests(unittest.TestCase):
             return 'held'
         self.assertEqual(controller.transition(expected=expected,active=self.active,run_v3=work),
                          {'status':'hold_native_readback_required','written':None})
+
+    def test_own_native_counters_advance_foreign_race_refuses(self):
+        from io import StringIO
+        from types import SimpleNamespace
+        from ragbridge.formal_model_pump import ExistingRelayController
+        from ragbridge.formal_owner import EmbeddingGate
+        pins={k:c*64 for k,c in zip(('launcher','reader','relay','provider','model','generation'),'abcdef')}
+        state={'observed':{'bindings':pins,'old_launcher_owned_teardown':False,
+                           'old_launcher_restartable':True,'same_relay_single_owner':True,
+                           'same_controller_gate_attached':True},
+               'quiesced':{'active_uploads':0,'active_parses':0,'pending_model_requests':0,'reader_drained':True},
+               'rollback':{k:pins[k] for k in ('launcher','reader','relay','generation')}}
+        state['rollback']['independent_can_reacquire']=True
+        relay=SimpleNamespace(stdin=StringIO(),stdout=StringIO())
+        gate=EmbeddingGate()
+        bridge=FormalRelayEpochBridge(incumbent_guard=lambda p:p=={'input':['old-query']},
+            gate=gate,incumbent_identity='a'*64,observe_identity=lambda:self.runtime)
+        controller=ExistingRelayController(held_relay=relay,bridge=bridge,gate=gate,
+                    native_embed=self.act,observe_state=lambda:state)
+        expected={'source':'d'*64,'lease':'9'*64}
+        known=lambda p:p.keys()=={'source','lease','kind'} and all(p[k]==v for k,v in expected.items())
+        target={'input':['approved-eight-exact-source']}
+        def good(active,own):
+            for kind,counter in [('upload','active_uploads'),('parse','active_parses')]:
+                job=expected|{'kind':kind}
+                with own(job):
+                    state['owned_job']=job
+                    state['quiesced'][counter]=1
+                    self.assertTrue(active())
+                    if kind=='parse':
+                        state['quiesced']['pending_model_requests']=1
+                        self.assertEqual(gate.query('approved-eight-exact-source',lambda p:p==target,
+                                                   lambda:bridge.admission(target)(self.act)),1)
+                        state['quiesced']['pending_model_requests']=0
+                    state['quiesced'][counter]=0
+                    del state['owned_job']
+                    self.assertTrue(active())
+            return 'owned_upload_parse_poll_complete'
+        self.assertEqual(controller.transition(expected=pins,active=self.active,run_v3=good,
+                          verify_claim=known),'owned_upload_parse_poll_complete')
+        def foreign(active,own):
+            job=expected|{'kind':'parse'}
+            with own(job):
+                state['owned_job']=job|{'lease':'0'*64}
+                state['quiesced']['pending_model_requests']=1
+                self.assertFalse(active())
+                self.assertIsNone(bridge.admission(target))
+        with self.assertRaises(ValueError):
+            controller.transition(expected=pins,active=self.active,run_v3=foreign,verify_claim=known)
+        self.assertEqual(self.calls,[target])
