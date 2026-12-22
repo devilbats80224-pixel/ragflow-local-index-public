@@ -23,3 +23,5 @@
 !/ci/arm_native/service_conf.yaml.template
 !/tests/test_arm_native_empty.py
 !/tests/test_formal_owner.py
+
+!/tests/test_frozen_incumbent.py
