@@ -181,13 +181,21 @@ class PinnedDockerInvocation:
             raise ValueError("exact local Docker host pin required")
         self.prefix=tuple(prefix);self.verify=verify;self.api=subprocess_api or subprocess
     def argv(self,args):
-        if self.verify() is not True or tuple(args[:3])!=self.prefix or len(args)<4 or any(
-                item in ('--host','-H','--context','-c') or item.startswith(('--host=','--context='))
-                for item in args[3:4]):
+        import re
+        if self.verify() is not True or tuple(args[:3])!=self.prefix or len(args)<4:
             raise ValueError("Docker host identity/context drift")
-        # Docker flags before the subcommand cannot be supplied except the pinned --host.
         if args[3] not in ('run','inspect','network','start','stop'):
             raise ValueError("unscoped Docker command")
+        options=list(args[4:])
+        if args[3]=='run':
+            # Existing scoped native probe runs one immutable image with a Python
+            # command. The Python -c is data after the image, not a Docker flag.
+            images=[i for i,item in enumerate(options) if re.fullmatch(r'sha256:[a-f0-9]{64}',item)]
+            if len(images)!=1 or options[images[0]+1:images[0]+5]!=['python','-I','-B','-c']:
+                raise ValueError("unpinned Docker image or command")
+            options=options[:images[0]]
+        if any(item in ('--host','-H','--context','-c') or item.startswith(('--host=','--context=','-H','-c')) for item in options):
+            raise ValueError("Docker host identity/context drift")
         return list(args)
     def popen(self,args,**kw):
         if 'env' in kw:raise ValueError("ambient Docker env rejected")

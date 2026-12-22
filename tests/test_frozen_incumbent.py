@@ -87,6 +87,12 @@ class StartupRouteTest(unittest.TestCase):
         inv=PinnedDockerInvocation(prefix,lambda:valid[0],subprocess_api=Fake())
         with self.assertRaises(ValueError):inv.popen([prefix[0],"start","-ai","exact"])
         with self.assertRaises(ValueError):inv.popen(prefix+["--context","foreign","start","exact"])
+        for flag in ('--context','-H','--host','--context=foreign','-Hunix:///foreign.sock','-cforeign'):
+            with self.assertRaises(ValueError):inv.popen(prefix+['start',flag,'exact'])
+        image='sha256:'+'f'*64
+        legal=prefix+['run','--rm',image,'python','-I','-B','-c','fixture']
+        self.assertEqual(inv.argv(legal),legal)
+        with self.assertRaises(ValueError):inv.argv(prefix+['run','--context','foreign',image,'python','-I','-B','-c','fixture'])
         valid[0]=False
         with self.assertRaises(ValueError):inv.popen(prefix+["start","-ai","exact"])
         self.assertEqual(calls,[])
