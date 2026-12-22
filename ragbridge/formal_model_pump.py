@@ -1,5 +1,5 @@
 """In-process adapter for incumbent model_pump. Does not register or start services."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from threading import Lock
 from copy import deepcopy
 import re
@@ -131,7 +131,7 @@ class ExistingRelayController:
     already-started foreign process. This object never signals or starts a
     process or opens another relay; any error preserves incumbent ownership.
     """
-    def __init__(self,*,held_relay,bridge,gate,native_embed,observe_state):
+    def __init__(self,*,held_relay,bridge,gate,native_embed,observe_state,hold_latch):
         if held_relay is None or held_relay.stdin is None or held_relay.stdout is None:
             raise ValueError('existing owned pipes required')
         self._relay=held_relay
@@ -140,6 +140,7 @@ class ExistingRelayController:
         self._gate=gate
         self._embed=native_embed
         self._observe=observe_state
+        self._hold_latch=hold_latch
         self._lock=Lock()
 
     def _held(self):
@@ -153,7 +154,14 @@ class ExistingRelayController:
     def transition(self,*,expected,active,run_v3,verify_claim=lambda _:False,record_hold=None):
         if not self._lock.acquire(blocking=False):
             return {'status':'hold_existing_maintenance','written':False}
+        stack=ExitStack()
         try:
+            try:
+                latch=stack.enter_context(self._hold_latch.lease())
+                if not latch.clear():
+                    return {'status':'hold_previous_native_readback','written':None}
+            except (AttributeError,ValueError,OSError,TypeError):
+                return {'status':'hold_durable_native_latch_unavailable','written':False}
             r=deepcopy(self._observe())
             if (not self._held() or active() is not True or not authorize_handoff(
                     expected=expected,observed=r['observed'],quiesced=r['quiesced'],rollback=r['rollback'])):
@@ -161,8 +169,10 @@ class ExistingRelayController:
             lock=Lock()
             owned_job=None
             last_native=None
+            last_attempt=None
             def active_owner_scope():
                 try:
+                    latch.check()
                     if not self._held() or active() is not True:return False
                     sample=self._observe()
                     if sample['observed']!=r['observed'] or sample['rollback']!=r['rollback']:
@@ -187,12 +197,23 @@ class ExistingRelayController:
                 def __call__(self):
                     return active_owner_scope()
                 def native_attempt(self):
-                    nonlocal last_native
+                    nonlocal last_native,last_attempt
                     if not active_owner_scope():
                         raise ValueError('native attempt scope lost')
                     with lock:
                         if owned_job is None:raise ValueError('native attempt scope detached')
-                        last_native=owned_job.copy()
+                        candidate=owned_job.copy()
+                    # Reserve and fsync the exact intent before native code may run.
+                    last_attempt=latch.arm(candidate,deepcopy(expected))
+                    last_native=candidate
+                    return last_attempt
+                def native_verified(self,attempt,receipt):
+                    if not active_owner_scope() or attempt!=last_attempt:
+                        raise ValueError('independent native receipt scope lost')
+                    with lock:
+                        if owned_job is None or owned_job!=last_native:
+                            raise ValueError('native receipt scope detached')
+                    latch.resolve(attempt,receipt)
             @contextmanager
             def take_owned(claim):
                 nonlocal owned_job
@@ -221,10 +242,11 @@ class ExistingRelayController:
                     if last_native is not None and callable(record_hold):
                         try:
                             receipt=record_hold({'status':'hold_native_readback_required','written':None,
-                                                'no_retry':True,'job':last_native.copy(),
+                                                'no_retry':True,'attempt':last_attempt,'job':last_native.copy(),
                                                 'bindings':deepcopy(expected)})
                         except (ValueError,RuntimeError,OSError):pass
                     return {'status':'hold_native_readback_required','written':None,
+                            'attempt':last_attempt,
                             'receipt':receipt if type(receipt) is str and SHA.fullmatch(receipt) else None}
                 try:
                     outcome=run_v3(active_owner_scope,take_owned)
@@ -232,10 +254,15 @@ class ExistingRelayController:
                     if last_native is not None:
                         return hold()
                     raise
-                if not active_owner_scope():
+                try:
+                    resolved=latch.clear()
+                except (ValueError,OSError,TypeError,KeyError):
+                    resolved=False
+                if not active_owner_scope() or not resolved:
                     return hold()
                 return outcome
             return owner_transaction(bridge=self._bridge,mounted_gate=self._gate,
                                      active=active_owner_scope,execute_v3=gated)
         finally:
-            self._lock.release()
+            try:stack.close()
+            finally:self._lock.release()

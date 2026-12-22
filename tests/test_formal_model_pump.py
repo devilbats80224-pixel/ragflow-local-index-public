@@ -1,6 +1,17 @@
+import os
+import tempfile
 import unittest
+from ragbridge.native_hold import DurableNativeHold
 from ragbridge.formal_model_pump import FormalRelayEpochBridge,owner_transaction,model_pump,authorize_handoff
 class Tests(unittest.TestCase):
+    def hold_latch(self, verify=lambda *a:False):
+        temp=tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        fd=os.open(temp.name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        self.addCleanup(os.close,fd)
+        st=os.fstat(fd)
+        return DurableNativeHold(fd,(st.st_dev,st.st_ino),
+             observe_dir=lambda:(os.stat(temp.name).st_dev,os.stat(temp.name).st_ino),verify_receipt=verify)
     def setUp(self):
         self.live=True; self.runtime='a'*64; self.calls=[]
         class Gate:
@@ -105,7 +116,7 @@ class Tests(unittest.TestCase):
         relay=SimpleNamespace(stdin=pipes[0],stdout=pipes[1],terminate=not_allowed,kill=not_allowed)
         execute=[]
         controller=ExistingRelayController(held_relay=relay,bridge=self.bridge,gate=self.gate,
-                    native_embed=self.act,observe_state=lambda:state)
+                    native_embed=self.act,observe_state=lambda:state,hold_latch=self.hold_latch())
         state['observed']['old_launcher_owned_teardown']=True
         self.assertEqual(controller.transition(expected=expected,active=self.active,
               run_v3=lambda *_:execute.append('upload'))['status'],'hold_relay_handoff')
@@ -135,7 +146,7 @@ class Tests(unittest.TestCase):
         state['rollback']['independent_can_reacquire']=True
         relay=SimpleNamespace(stdin=StringIO(),stdout=StringIO())
         controller=ExistingRelayController(held_relay=relay,bridge=self.bridge,gate=self.gate,
-                    native_embed=self.act,observe_state=lambda:state)
+                    native_embed=self.act,observe_state=lambda:state,hold_latch=self.hold_latch())
         def work(*lease):
             pending=self.bridge.admission({'input':['approved-eight-exact-source']})
             self.assertIsNotNone(pending)
@@ -146,7 +157,7 @@ class Tests(unittest.TestCase):
             if lease:self.assertFalse(lease[0]())
             return 'held'
         self.assertEqual(controller.transition(expected=expected,active=self.active,run_v3=work),
-                         {'status':'hold_native_readback_required','written':None,'receipt':None})
+                         {'status':'hold_native_readback_required','written':None,'receipt':None,'attempt':None})
 
     def test_own_native_counters_advance_foreign_race_refuses(self):
         from io import StringIO
@@ -165,7 +176,7 @@ class Tests(unittest.TestCase):
         bridge=FormalRelayEpochBridge(incumbent_guard=lambda p:p=={'input':['old-query']},
             gate=gate,incumbent_identity='a'*64,observe_identity=lambda:self.runtime)
         controller=ExistingRelayController(held_relay=relay,bridge=bridge,gate=gate,
-                    native_embed=self.act,observe_state=lambda:state)
+                    native_embed=self.act,observe_state=lambda:state,hold_latch=self.hold_latch())
         expected={'source':'d'*64,'lease':'9'*64}
         known=lambda p:p.keys()=={'source','lease','kind'} and all(p[k]==v for k,v in expected.items())
         target={'input':['approved-eight-exact-source']}
@@ -211,21 +222,64 @@ class Tests(unittest.TestCase):
         state['rollback']['independent_can_reacquire']=True
         relay=SimpleNamespace(stdin=StringIO(),stdout=StringIO())
         controller=ExistingRelayController(held_relay=relay,bridge=self.bridge,gate=self.gate,
-                   native_embed=self.act,observe_state=lambda:state)
+                   native_embed=self.act,observe_state=lambda:state,hold_latch=self.hold_latch())
         job={'kind':'upload','source':'a'*64,'lease':'b'*64}
         sealed=[]
         def receipt(doc):
             sealed.append(doc)
             return 'e'*64
-        attempts=[]
+        attempts=[]; attempt_ids=[]
         def work(active,own):
             with own(job) as lease:
-                lease.native_attempt()
+                attempt_ids.append(lease.native_attempt())
                 attempts.append('one simulated native upload')
                 state['observed']['same_controller_gate_attached']=False
         result=controller.transition(expected=pins,active=self.active,run_v3=work,
                          verify_claim=lambda c:c==job,record_hold=receipt)
-        self.assertEqual(result,{'status':'hold_native_readback_required','written':None,'receipt':'e'*64})
+        self.assertEqual(result,{'status':'hold_native_readback_required','written':None,'receipt':'e'*64,'attempt':attempt_ids[0]})
         self.assertEqual(attempts,['one simulated native upload'])
         self.assertEqual(sealed,[{'status':'hold_native_readback_required','written':None,
-                                  'no_retry':True,'job':job,'bindings':pins}])
+                                  'no_retry':True,'attempt':attempt_ids[0],'job':job,'bindings':pins}])
+
+    def test_oserror_blocks_next_controller_until_independent_readback(self):
+        from io import StringIO
+        from types import SimpleNamespace
+        from ragbridge.formal_model_pump import ExistingRelayController
+        pins={k:c*64 for k,c in zip(('launcher','reader','relay','provider','model','generation'),'abcdef')}
+        state={'observed':{'bindings':pins,'old_launcher_owned_teardown':False,
+                           'old_launcher_restartable':True,'same_relay_single_owner':True,
+                           'same_controller_gate_attached':True},
+               'quiesced':{'active_uploads':0,'active_parses':0,'pending_model_requests':0,'reader_drained':True},
+               'rollback':{k:pins[k] for k in ('launcher','reader','relay','generation')}}
+        state['rollback']['independent_can_reacquire']=True
+        relay=SimpleNamespace(stdin=StringIO(),stdout=StringIO())
+        job={'kind':'upload','source':'0'*64,'lease':'1'*64}
+        accepted={}
+        hold=self.hold_latch(lambda value,attempt,record: value['job']==job and
+                 value['bindings']==pins and accepted.get(attempt)==record)
+        def build():
+            return ExistingRelayController(held_relay=relay,bridge=self.bridge,gate=self.gate,
+                native_embed=self.act,observe_state=lambda:state,hold_latch=hold)
+        calls=[]
+        def lost(active,own):
+            with own(job) as gate:
+                attempt=gate.native_attempt()
+                calls.append(attempt)
+                raise OSError('socket closed after native request')
+        a=build().transition(expected=pins,active=self.active,run_v3=lost,verify_claim=lambda c:c==job)
+        self.assertEqual(a['status'],'hold_native_readback_required')
+        self.assertIsNone(a['written'])
+        self.assertEqual(calls,[a['attempt']])
+        b=build().transition(expected=pins,active=self.active,run_v3=lost,verify_claim=lambda c:c==job)
+        self.assertEqual(b,{'status':'hold_previous_native_readback','written':None})
+        self.assertEqual(len(calls),1)
+        with hold.lease() as journal:
+            with self.assertRaises(ValueError):
+                journal.resolve(a['attempt'],'2'*64)
+            self.assertFalse(journal.clear())
+            accepted[a['attempt']]='3'*64
+            journal.resolve(a['attempt'],'3'*64)
+            self.assertTrue(journal.clear())
+        self.assertEqual(build().transition(expected=pins,active=self.active,run_v3=lambda *_:'readback_satisfied'),
+                         'readback_satisfied')
+        self.assertEqual(len(calls),1)
