@@ -74,3 +74,35 @@ class TestFormalReaderProjection(unittest.TestCase):
     generation.reader_documents(new, old, observed, {'c'*32})
   with self.assertRaises(Hold):
    generation.reader_documents(new, {'source.md':{'document':'c'*32,'digest':'e'*64}}, catalog, {'c'*32})
+
+class TestNativeReaderProjection(unittest.TestCase):
+ def test_queries_only_active_id_while_retaining_verified_old_original(self):
+  from hashlib import sha256
+  from ragbridge import generation
+  raw={'a'*32:b'old','b'*32:b'new'}
+  old={'note.md':{'document':'a'*32,'digest':sha256(b'old').hexdigest()}}
+  current={'note.md':{'document':'b'*32,'digest':sha256(b'new').hexdigest()}}
+  rows=[{'id':doc,'ingestion_status':'COMPLETED','chunk_count':1} for doc in raw]
+  self.assertEqual(generation.read_native_projection(current,old,lambda:rows,raw.__getitem__),('b'*32,))
+  rows[1]['chunk_count']=0
+  with self.assertRaises(Hold):
+   generation.read_native_projection(current,old,lambda:rows,raw.__getitem__)
+  self.assertEqual(generation.read_native_projection(old,current,lambda:rows,raw.__getitem__),('a'*32,))
+
+ def test_unknown_or_duplicate_id_is_refused_before_reading_any_original(self):
+  from hashlib import sha256
+  from ragbridge import generation
+  old={'note.md':{'document':'a'*32,'digest':sha256(b'old').hexdigest()}}
+  row={'id':'a'*32,'ingestion_status':'COMPLETED','chunk_count':1}
+  for rows in ([row,row], [row,row|{'id':'c'*32}]):
+   with self.assertRaises(Hold):
+    generation.read_native_projection(old,old,lambda:rows,lambda _:self.fail('read an unchecked ID'))
+
+ def test_refuses_catalog_change_between_original_read_and_second_list(self):
+  from hashlib import sha256
+  from ragbridge import generation
+  prev={'note.md':{'document':'a'*32,'digest':sha256(b'old').hexdigest()}}
+  row={'id':'a'*32,'ingestion_status':'COMPLETED','chunk_count':1}
+  listings=iter(([row],[row|{'chunk_count':2}]))
+  with self.assertRaisesRegex(Hold,'catalog changed'):
+   generation.read_native_projection(prev,prev,lambda:next(listings),lambda _:b'old')

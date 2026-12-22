@@ -78,3 +78,43 @@ def verify(old, target, sources, observed):
             genuine=True
     if not genuine:raise Hold('no change to activate')
     return hashlib.sha256(json.dumps(target,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
+
+def read_native_projection(active, retained, list_documents, download_original):
+    """Read one stable existing private catalog through authenticated GET adapters.
+
+    The caller pins both manifests and binds the callbacks to the same authorized
+    dataset. The adapter must return a complete catalog, not a partial API page.
+    Originals never leave this process. No API calls are made for unknown IDs.
+    """
+    active_ids,retained_ids=_flatten(active),_flatten(retained)
+    if any(active_ids[k]!=retained_ids[k] for k in active_ids.keys() & retained_ids.keys()):
+        raise Hold('conflicting pinned original')
+    expected=retained_ids|active_ids
+
+    def inventory():
+        rows=list_documents()
+        if type(rows) is not list or len(rows)!=len(expected):
+            raise Hold('native catalog membership')
+        observed={}
+        for row in rows:
+            if type(row) is not dict:
+                raise Hold('native catalog row')
+            doc,status,count=row.get('id'),row.get('ingestion_status'),row.get('chunk_count')
+            if (type(doc) is not str or doc not in expected or doc in observed
+                    or type(status) is not str or type(count) is not int or count<0):
+                raise Hold('native catalog row')
+            observed[doc]=status,count
+        return observed
+
+    before=inventory()
+    digests={}
+    for doc in sorted(expected):
+        raw=download_original(doc)
+        if type(raw) is not bytes or not 0<len(raw)<=1048576:
+            raise Hold('native original format')
+        digests[doc]=hashlib.sha256(raw).hexdigest()
+    if inventory()!=before:
+        raise Hold('native catalog changed while checking originals')
+    ready={doc for doc,(status,count) in before.items() if status=='COMPLETED' and count>0}
+    return reader_documents(active,retained,digests,ready)
