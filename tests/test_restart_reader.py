@@ -120,3 +120,86 @@ class RunningReadAttachment(unittest.TestCase):
   self.accept=True
   self.live=[dict(self.rows[0],instance='d'*64),*self.rows[1:]]
   with self.assertRaises(ValueError):reader('first citation')
+
+
+class SameOwnerMaintenance(unittest.TestCase):
+ def setUp(self):
+  self.label='existing-reader-label'
+  self.runtime='a'*64
+  self.route={'label':self.label,'endpoint':'b'*64,'dataset':'c'*32,'launcher':'d'*64,
+              'reader':'e'*64,'catalog':'f'*64,'runtime':self.runtime}
+  self.new=self.route|{'launcher':'e'*64,'reader':'d'*64}
+  self.rollback=self.route|{'launcher':'d'*64,'reader':'1'*64}
+  self.current=dict(self.route)
+  self.preserved={'proof':'3'*64,'route':self.rollback}
+  self.operation=[]
+  self.time=0.0
+  self.allow=True
+  self.valid=True
+  self.repair_ok=True
+
+ def plan(self):
+  return r.same_owner_maintenance_plan(self.route,self.new,self.preserved,
+     current=lambda:self.current.copy(), verify_rollback=lambda recipe:recipe==self.preserved)
+
+ def handler(self,plan,operation=None):
+  def mount(expected,desired):
+   self.assertEqual(self.current,expected)
+   self.operation.append(desired['reader'])
+   self.current=dict(desired)
+  def attach():
+   if not self.repair_ok:
+    raise ValueError('old native citations unavailable')
+   return lambda q:[{'question':q}]
+  return r.run_same_owner_maintenance(plan,clock=lambda:self.time,seconds=10,
+      authorize=lambda proposed:self.allow and proposed==plan,valid=lambda _:self.valid,
+      current=lambda:self.current.copy(),replace=mount,reattach=attach,
+      validate=callable,verify_restored=lambda old:old==self.rollback,
+      operation=operation or (lambda query:query('exact prior witness')))
+
+ def test_new_package_returns_to_independently_verified_backout_same_endpoint(self):
+  result=self.handler(self.plan())
+  self.assertEqual(result,[{'question':'exact prior witness'}])
+  self.assertEqual(self.current,self.rollback)
+  self.assertEqual(self.operation,[self.new['reader'],self.rollback['reader']])
+
+ def test_no_activation_on_unproven_rollback_or_existing_route_change(self):
+  with self.assertRaises(ValueError):
+   r.same_owner_maintenance_plan(self.route,self.new,self.preserved,
+      current=lambda:self.current.copy(),verify_rollback=lambda _:False)
+  plan=self.plan()
+  self.current['endpoint']='9'*64
+  with self.assertRaises(ValueError):self.handler(plan)
+  self.assertEqual(self.operation,[])
+
+ def test_fresh_native_attachment_failure_restores_verified_backout(self):
+  self.repair_ok=False
+  with self.assertRaises(ValueError):self.handler(self.plan())
+  self.assertEqual(self.operation,[self.new['reader'],self.rollback['reader']])
+  self.assertEqual(self.current,self.rollback)
+
+
+ def test_scope_timeout_restores_old_route_and_leaked_callable_stays_closed(self):
+  seen=[]
+  def late(query):
+   seen.append(query)
+   self.time=10.1
+   return query('exact prior witness')
+  with self.assertRaisesRegex(ValueError,'maintenance expired'):
+   self.handler(self.plan(),late)
+  self.assertEqual(self.current,self.rollback)
+  with self.assertRaises(ValueError):seen[0]('exact prior witness')
+
+ def test_truthy_but_not_exact_live_lease_does_not_mutate_registration(self):
+  self.valid='not an affirmative live lease'
+  with self.assertRaises(ValueError):self.handler(self.plan())
+  self.assertEqual(self.operation,[])
+
+ def test_outside_registration_change_is_not_overwritten(self):
+  third=self.route|{'reader':'9'*64}
+  def outside(_):
+   self.current=third.copy()
+  with self.assertRaisesRegex(ValueError,'outside this transaction'):
+   self.handler(self.plan(),outside)
+  self.assertEqual(self.current,third)
+  self.assertEqual(self.operation,[self.new['reader']])

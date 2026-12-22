@@ -180,3 +180,101 @@ def attach_running_reader(pins, active, retained, *, dataset, endpoint, observe,
             raise s.Stop('witness not in old active generation')
         read(question,doc,ids)
     return lambda question: read(question,expected_ids=ids)
+
+
+def _route_binding(value):
+    from .append_facade import ID
+    fields={'label','endpoint','dataset','launcher','reader','catalog','runtime'}
+    if (type(value) is not dict or set(value)!=fields or type(value['label']) is not str
+            or not 1<=len(value['label'])<=160 or not value['label'].isascii()
+            or any(not (a.isalnum() or a in '.-_') for a in value['label'])
+            or type(value['dataset']) is not str or not ID.fullmatch(value['dataset'])
+            or not all(p._hash(value[k]) for k in ('endpoint','launcher','reader','catalog','runtime'))):
+        raise s.Stop('unverified existing owner read route')
+    return value.copy()
+
+
+def same_owner_maintenance_plan(current_route, maintenance_route, rollback, *, current,verify_rollback):
+    """Prepare exact same-endpoint read-only installation; no OS actions or grant.
+
+    The actual owner supplies independent evidence that the old pinned catalog
+    can be booted via rollback on already-running native stock. Merely retaining
+    a prior launcher hash or archived citation is not a bootable rollback.
+    """
+    before,temporary=map(_route_binding,(current_route,maintenance_route))
+    if type(rollback) is not dict or set(rollback)!={'proof','route'} or not p._hash(rollback['proof']):
+        raise s.Stop('independently bootable rollback recipe required')
+    restored=_route_binding(rollback['route'])
+    stable={'label','endpoint','dataset','catalog','runtime'}
+    if (temporary==before or temporary==restored or
+            any(len({before[key],temporary[key],restored[key]})!=1 for key in stable)):
+        raise s.Stop('maintenance must preserve label, endpoint, dataset and old catalog')
+    recipe={'proof':rollback['proof'],'route':restored.copy()}
+    if current()!=before or verify_rollback(recipe) is not True or current()!=before:
+        raise s.Stop('incumbent or rollback not independently verified')
+    return {'mode':'same_endpoint_read_only','before':before,'temporary':temporary,
+            'rollback':restored,'rollback_proof':recipe['proof']}
+
+
+def run_same_owner_maintenance(plan, *, seconds, clock, authorize, valid, current,
+                               replace, reattach, validate, verify_restored, operation):
+    """Run only in the actual owner controller with exact CAS and a read adapter.
+
+    `replace` is the owner controller's same-label compare-and-swap boot action.
+    `reattach` must run the production read-only attachment for the preserved
+    catalog, including fresh #39 citations. `operation` gets only its restricted
+    query function; no native write methods, ACLs, sockets or token are exposed.
+    Owner supervisor still enforces stop/rollback if this process is interrupted.
+    """
+    from copy import deepcopy
+    if (type(plan) is not dict or set(plan)!={'mode','before','temporary','rollback','rollback_proof'}
+            or plan['mode']!='same_endpoint_read_only' or not p._hash(plan['rollback_proof'])
+            or type(seconds) is not int or not 1<=seconds<=120):
+        raise s.Stop('bounded owner maintenance plan is required')
+    plan=deepcopy(plan)
+    before,temporary,rollback=(_route_binding(plan[x]) for x in ('before','temporary','rollback'))
+    if any(len({before[key],temporary[key],rollback[key]})!=1
+           for key in ('label','endpoint','dataset','catalog','runtime')):
+        raise s.Stop('maintenance changes protected deployment binding')
+    if (temporary==before or temporary==rollback or current()!=before
+            or authorize(deepcopy(plan)) is not True or current()!=before):
+        raise s.Stop('exact live owner approval is required')
+    deadline=clock()+seconds
+
+    def still_open():
+        return clock()<deadline and valid(deepcopy(plan)) is True and current()==temporary
+
+    def require_open():
+        if not still_open():
+            raise s.Stop('same-endpoint maintenance expired or owner binding changed')
+
+    if valid(deepcopy(plan)) is not True:
+        raise s.Stop('owner capability revoked before activation')
+    try:
+        replace(before.copy(),temporary.copy())
+        require_open()
+        restricted=reattach()
+        require_open()
+        if not callable(restricted) or validate(restricted) is not True:
+            raise s.Stop('fresh independently scoped native citations missing')
+
+        def query(question):
+            require_open()
+            if (type(question) is not str or not 2<=len(question)<=240
+                    or not question.isprintable() or question.strip()!=question):
+                raise s.Stop('bounded exact maintenance query required')
+            result=restricted(question)
+            require_open()
+            return result
+
+        result=operation(query)
+        require_open()
+        return result
+    finally:
+        observed=current()
+        if observed==temporary:
+            replace(temporary.copy(),rollback.copy())
+            if current()!=rollback or verify_restored(rollback.copy()) is not True or current()!=rollback:
+                raise s.Stop('exact same-endpoint rollback readback failed')
+        elif observed!=before:
+            raise s.Stop('owner registration changed outside this transaction')
