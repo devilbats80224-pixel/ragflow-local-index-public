@@ -1,0 +1,168 @@
+"""In-process adapter for incumbent model_pump. Does not register or start services."""
+from contextlib import contextmanager
+from threading import Lock
+from copy import deepcopy
+import re
+
+SHA=re.compile(r'[a-f0-9]{64}\Z')
+
+class FormalRelayEpochBridge:
+    def __init__(self,*,incumbent_guard,gate,incumbent_identity,observe_identity):
+        if not callable(incumbent_guard) or not callable(getattr(gate,'admit',None)):
+            raise ValueError('real model relay configuration')
+        if not SHA.fullmatch(incumbent_identity):
+            raise ValueError('real model relay identity')
+        self._guard=incumbent_guard
+        self._gate=gate
+        self._identity=incumbent_identity
+        self._observe=observe_identity
+        self._state=Lock()
+        self._phase=None
+        self._epoch=object()
+
+    def _same(self):
+        return self._observe()==self._identity
+
+    def admission(self, payload):
+        """Call from incumbent model_pump before native('/api/embed', ...)."""
+        with self._state:
+            if not self._same():return None
+            epoch=self._epoch; phase=self._phase; private=deepcopy(payload)
+            if phase is None:
+                if self._guard(private) is not True:return None
+                def invoke(callback):
+                    with self._state:
+                        if self._epoch is not epoch or not self._same() or self._guard(private) is not True:
+                            return None
+                        return callback(private)
+                return invoke
+            if phase() is not True:return None
+            admit=self._gate.admit(private)
+            if admit is None:return None
+            def invoke(callback):
+                with self._state:
+                    if self._epoch is not epoch or not self._same() or phase() is not True:return None
+                    return admit(callback)
+            return invoke
+
+    @contextmanager
+    def maintenance(self,*,mounted_gate,active):
+        """Actual attested attached gate check MUST precede upload/parse."""
+        with self._state:
+            if (mounted_gate is not self._gate or not self._same() or self._phase is not None
+                    or active() is not True):
+                raise ValueError('maintenance relay unbound before upload')
+            self._phase=active
+            self._epoch=object()
+        try:
+            yield
+        finally:
+            with self._state:
+                self._phase=None
+                self._epoch=object()
+
+def owner_transaction(*, bridge, mounted_gate, active, execute_v3):
+    """No callback at all until incumbent model pump uses identical attached gate."""
+    with bridge.maintenance(mounted_gate=mounted_gate,active=active):
+        if active() is not True:raise ValueError('maintenance lease inactive')
+        return execute_v3()
+
+
+def pump_row(row, *, bridge, native_embed):
+    """Incumbent relay stream request -> native embedding response, or empty denial.
+
+    Call before forwarding a line to the exact previously registered local model.
+    Rejections never carry the caller's source or exception text over the relay.
+    """
+    import json
+    import math
+    try:
+        if type(row) is not str or len(row.encode('utf-8'))>768000:return {}
+        payload=json.loads(row)
+        if type(payload) is not dict or type(payload.get('input')) is not list:return {}
+        admitted=bridge.admission(payload)
+        if admitted is None:return {}
+        def embed(value):
+            ans=native_embed(value)
+            vectors=ans['embeddings']
+            if (type(vectors) is not list or len(vectors)!=len(value['input'])
+                    or not all(type(v) is list and len(v)==1024 and all(
+                        type(x) in (int,float) and math.isfinite(x) for x in v) for v in vectors)):
+                return {}
+            return ans
+        return admitted(embed) or {}
+    except (OSError,ValueError,TypeError,KeyError,OverflowError):
+        return {}
+
+
+def model_pump(relay, *, bridge, native_embed):
+    """Adapter for the incumbent single-owned stdout/stdin, no spawn/attach/stop."""
+    import json
+    for row in relay.stdout:
+        answer=pump_row(row,bridge=bridge,native_embed=native_embed)
+        relay.stdin.write(json.dumps(answer,separators=(',',':'))+'\n')
+        relay.stdin.flush()
+
+
+def authorize_handoff(*, expected, observed, quiesced, rollback):
+    """Preflight only, refuses one-shot destructive lifecycle. No transition actions."""
+    names={'launcher','reader','relay','provider','model','generation'}
+    if (type(expected) is not dict or set(expected)!=names or not all(
+            type(v) is str and SHA.fullmatch(v) for v in expected.values())
+            or expected['reader']==expected['relay']
+            or type(observed) is not dict or observed.get('bindings')!=expected
+            or observed.get('old_launcher_owned_teardown') is not False
+            or observed.get('old_launcher_restartable') is not True
+            or observed.get('same_relay_single_owner') is not True
+            or observed.get('same_controller_gate_attached') is not True
+            or type(quiesced) is not dict or quiesced !={
+                'active_uploads':0,'active_parses':0,'pending_model_requests':0,'reader_drained':True}
+            or type(rollback) is not dict or rollback !={
+                'launcher':expected['launcher'],'reader':expected['reader'],'relay':expected['relay'],
+                'generation':expected['generation'],'independent_can_reacquire':True}):
+        return False
+    return True
+
+
+class ExistingRelayController:
+    """Maintenance ownership transfer inside the same existing owner process.
+
+    Construct at the incumbent relay adoption point, *not* by attaching to an
+    already-started foreign process. This object never signals or starts a
+    process or opens another relay; any error preserves incumbent ownership.
+    """
+    def __init__(self,*,held_relay,bridge,gate,native_embed,observe_state):
+        if held_relay is None or held_relay.stdin is None or held_relay.stdout is None:
+            raise ValueError('existing owned pipes required')
+        self._relay=held_relay
+        self._pipes=(held_relay.stdin,held_relay.stdout)
+        self._bridge=bridge
+        self._gate=gate
+        self._embed=native_embed
+        self._observe=observe_state
+        self._lock=Lock()
+
+    def _held(self):
+        return (self._relay.stdin,self._relay.stdout)==self._pipes and all(
+            hasattr(x,'closed') and not x.closed for x in self._pipes)
+
+    def steady_pump(self):
+        if not self._held():raise ValueError('existing pipe displaced')
+        model_pump(self._relay,bridge=self._bridge,native_embed=self._embed)
+
+    def transition(self,*,expected,active,run_v3):
+        if not self._lock.acquire(blocking=False):
+            return {'status':'hold_existing_maintenance','written':False}
+        try:
+            r=deepcopy(self._observe())
+            if (not self._held() or active() is not True or not authorize_handoff(
+                    expected=expected,observed=r['observed'],quiesced=r['quiesced'],rollback=r['rollback'])):
+                return {'status':'hold_relay_handoff','written':False}
+            def gated():
+                if not self._held() or active() is not True or self._observe()!=r or not authorize_handoff(
+                        expected=expected,observed=r['observed'],quiesced=r['quiesced'],rollback=r['rollback']):
+                    return {'status':'hold_relay_handoff','written':False}
+                return run_v3()
+            return owner_transaction(bridge=self._bridge,mounted_gate=self._gate,active=active,execute_v3=gated)
+        finally:
+            self._lock.release()
