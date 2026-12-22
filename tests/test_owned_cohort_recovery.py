@@ -60,3 +60,28 @@ class Recovery(unittest.TestCase):
         self.witness['graph']='0'*64
         with self.assertRaises(ValueError):self.run_case()
         self.assertFalse(self.actions)
+
+    def test_crash_after_start_before_readback_is_not_inferred(self):
+        class Panic(BaseException):pass
+        existing=self.start_exact
+        def abrupt(cid):
+            instance=existing(cid)
+            if len(self.actions)==3:raise Panic()
+            return instance
+        self.start_exact=abrupt
+        with self.assertRaises(Panic):self.run_case()
+        old=self.pins['boot']
+        self.assertIn((old,'intent-minio'),self.receipts)
+        self.assertNotIn((old,'readback-minio'),self.receipts)
+        last=self.receipts[old,'readback-es01']
+        proposal={k:last[k] for k in ('boot','graph','initial','started')}
+        self.pins['boot']='2'*64
+        with self.assertRaises(ValueError):
+            self.run_case(resume_receipt=proposal,authenticate_resume=lambda *a:True)
+        self.assertEqual(self.actions[-1],('start','minio'))
+
+    def test_per_role_readback_precedes_next_intent(self):
+        self.assertEqual(self.run_case()['status'],'restored_readonly_same_cohort')
+        phases=[phase for _,phase in self.receipts]
+        want=['intent']+[phase+'-'+role for role in ROLES for phase in ('intent','readback')]+['ready']
+        self.assertEqual(phases,want)

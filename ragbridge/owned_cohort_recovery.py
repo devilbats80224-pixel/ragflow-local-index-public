@@ -89,10 +89,11 @@ def restore(*, pins, observed, stopped_receipt, trusted_lease, authenticate, run
     journal_state={'boot':expected['boot'],'graph':expected['graph'],'initial':initial}
     # Must durably reserve the independent fresh boot name before any start.
     _need(_hash(receipt_out('intent',journal_state)))
-    def check():
+    def check(expected_owned=None):
+        safe=owned if expected_owned is None else expected_owned
         now=_rows(observed(),cohort)
         _need(authenticate(trusted_lease,expected,initial) is True and
-              all((now[r]['state'],now[r]['instance'])==(('running',owned[r]) if r in owned else ('stopped',None))
+              all((now[r]['state'],now[r]['instance'])==(('running',safe[r]) if r in safe else ('stopped',None))
                   for r in ROLES))
         return now
     try:
@@ -104,8 +105,14 @@ def restore(*, pins, observed, stopped_receipt, trusted_lease, authenticate, run
             if role in owned:
                 _need(runtime.wait_health(cohort[role]['id'],owned[role]) is True)
                 continue
+            _need(_hash(receipt_out('intent-'+role,journal_state|{'role':role,'owned':owned.copy()})))
+            check()
             instance=runtime.start_exact(cohort[role]['id'])
             _need(_hash(instance))
+            provisional=owned|{role:instance}
+            observed_start=check(provisional)
+            _need(_hash(receipt_out('readback-'+role,journal_state|{'role':role,
+                           'started':provisional,'observation':observed_start[role]})))
             owned[role]=instance
             check()
             _need(runtime.wait_health(cohort[role]['id'],instance) is True)
