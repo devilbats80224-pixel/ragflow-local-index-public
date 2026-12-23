@@ -29,3 +29,5 @@
 !/tests/test_normal_owner_transition.py
 
 !/tests/test_owner_cold_queue.py
+
+!/tests/test_owner_unattempted_continuation.py
