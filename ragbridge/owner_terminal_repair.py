@@ -127,6 +127,48 @@ def _dispatched(j):
     _need(j.maybe('terminal_repair_not_sent') is None and transport['value']=={'send_sha':send['sha']} and dispatch['value']=={'send_sha':send['sha'],'transport_sha':transport['sha'],'minimum_budget':p.minimum_budget})
     return o,g,a,dispatch
 
+def validate_repair_pending_readback(j,evidence,*,verify_native):
+    """One narrowly recognized same-owner UNSTART/RUNNING race.
+
+    This is a *read-only* pending result after the existing durable dispatch;
+    it never issues a permit, sends a request, allows embedding input, marks
+    completion or changes the historical journal. Other queue/status shapes
+    stay ambiguous. The independent native verifier authenticates the exact
+    current owner/source/task, historical logs and archive inventory.
+    """
+    _need(type(j)is EventJournal and callable(verify_native) and type(evidence)is dict)
+    o,g,a,dispatch=_dispatched(j);e=j.event
+    _need(all(j.maybe('terminal_repair_'+phase)is None for phase in ('completed','promoted','failed','not_sent')))
+    z=evidence
+    _need(set(z)=={'identity','principal','generation','graph_sha','dispatch_sha','source_sha','rows','archive','task','index_rows','history','current','named','joined'})
+    _need((z['identity'],z['generation'],z['graph_sha'],z['dispatch_sha'],z['source_sha'])==(o.identity,o.generation,o.graph_sha,dispatch['sha'],e.new_sha))
+    principal=z['principal']
+    _need(type(principal)is dict and set(principal)=={'account','tenant','dataset','owner','permission','existing_only'} and _hex(principal['account'],32) and _hex(principal['tenant'],32) and principal['dataset']==e.dataset and principal['owner']is True and principal['permission']=='me' and principal['existing_only']is True and _digest(principal)==o.principal_sha)
+    _need(type(z['index_rows'])is int and z['index_rows']==0 and z['task']=={'id':o.task,'dataset_id':e.dataset,'user_id':principal['account'],'document_id':o.document,'status':'RUNNING'})
+    q=terminal_retry_quarantine_receipt(j)['value']['failure']
+    history=[{'log':q[k+'_log'],'run':q[k+'_run'],'event':q[k+'_event'],'event_sha':q[k+'_event_sha'],'status':'FAILED'} for k in ('previous','current')]
+    _need(z['history']==history and all(type(x['run'])is int and type(x['event'])is int for x in z['history']))
+    current=z['current']
+    _need(type(current)is dict and set(current)=={'log','run','event','event_sha','terminal'} and _hex(current['log'],32) and current['log'] not in (q['previous_log'],q['current_log']) and type(current['run'])is int and current['run']==o.prior_run+1 and type(current['event'])is int and current['event']>o.prior_event and _hex(current['event_sha'],64) and current['event_sha'] not in (q['previous_event_sha'],q['current_event_sha']) and current['terminal']is False)
+    archive=z['archive'];rows=z['rows']
+    _need(type(archive)is dict and o.document not in archive and all(_hex(k,32) and _hex(v,64) for k,v in archive.items()) and all(archive.get(row['id'])==row['sha256'] for row in g.values()))
+    _need(type(rows)is list and len(rows)==len(archive)+1 and all(type(x)is dict and set(x)=={'id','name','ingestion_status','chunk_count'} and _hex(x['id'],32) and type(x['name'])is str and type(x['chunk_count'])is int for x in rows) and {x['id'] for x in rows}==set(archive)|{o.document})
+    _need(all(x['ingestion_status']=='COMPLETED' and x['chunk_count']>0 for x in rows if x['id']!=o.document))
+    row=next(x for x in rows if x['id']==o.document)
+    _need(row=={'id':o.document,'name':e.native_name,'ingestion_status':'UNSTART','chunk_count':0})
+    # Require one actual already-owned in-flight message and its exact named
+    # consumer. Do not project or fabricate a RUNNING document state, and do
+    # not change the ordinary model/queue permission checks.
+    from .owner_cold_queue import STREAM,CONSUMER
+    named=z['named'];joined=z['joined']
+    expected_consumer={'name':CONSUMER,'filter_subject':'tasks.>','ack_policy':'explicit','pending':0,'ack_pending':1}
+    expected_stream={'name':STREAM,'config':{'name':STREAM,'subjects':['tasks.>'],'retention':'workqueue','storage':'file'},'messages':1,'consumer_count':1,'consumers':[expected_consumer]}
+    _need(type(named)is dict and named=={'streams':1,'consumers':1,'messages':1,'details':[expected_stream],'read_only':True} and named['read_only']is True and all(type(named[k])is int for k in ('streams','consumers','messages')) and type(named['details'][0]['messages'])is int and type(named['details'][0]['consumer_count'])is int and all(type(named['details'][0]['consumers'][0][k])is int for k in ('pending','ack_pending')))
+    _need(type(joined)is dict and joined=={'messages':1,'consumers':1,'tasks':[{'task':o.task,'document':o.document,'dataset':e.dataset}],'read_only':True} and joined['read_only']is True and type(joined['messages'])is int and type(joined['consumers'])is int)
+    digest=_digest(z)
+    _need(verify_native(e,z)==digest and _digest(z)==digest and _dispatched(j)==(o,g,a,dispatch) and all(j.maybe('terminal_repair_'+phase)is None for phase in ('completed','promoted','failed','not_sent')))
+    return {'status':'await_native_parse','native_writes':0}
+
 def _outcome(j,completed,*,status):
     o,g,a,dispatch=_dispatched(j)
     keys={'identity','readback_identity','principal_sha','document','task','previous_log','previous_event','previous_event_sha','current_log','current_event','current_event_sha','run_count','source_sha','status','chunks','index_rows','queue_empty','proof_sha'}
