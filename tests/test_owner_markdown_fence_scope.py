@@ -37,6 +37,37 @@ class Tests(unittest.TestCase):
         self.assertTrue(gate(payload('Previous exact source 123\ncommand --count 456')))
         long=b'prior\n\n'+b'`'*17+b'txt\n```sh\nbody\n```\n'+b'`'*17+b'\n'
         self.assertEqual(fence_language_projection(long),long)
+    def test_exact_inline_leaf_and_top_level_block_join(self):
+        raw='### Public heading\n\nBefore `value1`、`value2`、`value3`, exact source 123\n\n```sh\ncommand --count 456\nkeep `literal` and -12.5\n```\n\nAfter exact source 789，\n'.encode()
+        candidate='### Public heading\nBefore value1、value2、value3, exact source 123\ncommand --count 456\nkeep `literal` and -12.5\nAfter exact source 789，'
+        legacy=lambda _:False
+        gate=augment_scope(raw,h(raw),model=MODEL,legacy=legacy)
+        self.assertTrue(gate(payload(candidate)))
+        for altered in (
+            candidate.replace('value1、value2','value2、value1'),
+            candidate.replace('value1、value2','value1，value2'),
+            candidate.replace('value1','value'),
+            candidate.replace('count 456','count 45'),
+            candidate.replace('count 456','count -456'),
+            candidate.replace('-12.5','12.5'),
+            candidate.replace('-12.5','-1.25'),
+            candidate.replace('`literal`','literal'),
+            candidate.replace('value1、value2','value1、foreign'),
+            candidate.replace('command --count','command -count'),
+            candidate.replace('exact source 123','exact source 12 3'),
+            candidate.replace('After exact source 789，','After exact source 789'),
+            candidate[1:],candidate[:-1],
+        ):
+            self.assertFalse(gate(payload(altered)),repr(altered))
+        # Still does not turn an inline-code-only change into authority.
+        self.assertFalse(gate(payload('Before value1、value2、value3, exact source 123')))
+    def test_inline_ambiguous_non_top_level_remains_literal(self):
+        for line in ('Before `unpaired','Before ``value``',r'Before \ `escaped`','    Before `indented`','> Before `quoted`','Before ` edge `','Before `one` and `unclosed','- Before `value`','1. Before `value`','### Heading `value`','Before `value`\n---','- list start\nBefore `value`','  - list start\nBefore `value`','   1. list start\nBefore `value`','  > quote start\nBefore `value`','Before `value`\n  ---'):
+            raw=(line+'\n\n```sh\ncommand --count 456\n```\n').encode()
+            candidate=line.replace('`','')+'\ncommand --count 456'
+            gate=augment_scope(raw,h(raw),model=MODEL,legacy=lambda _:False)
+            self.assertFalse(gate(payload(candidate)),line)
+
     def test_diagnostic_no_raw_payload(self):
         x=payload('private arbitrary content')
         for reason in ('queue_scope','source_projection','queue_observation_error','source_observation_error','authority_or_epoch','native_response'):
