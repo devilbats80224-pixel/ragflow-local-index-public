@@ -247,6 +247,42 @@ class Test(unittest.TestCase):
             with self.assertRaises(ValueError):project(rows+[failed,running],foreign)
         with self.assertRaises(ValueError):project(rows+[failed],ev=E)
 
+    def test_terminal_postcommit_readback_exact_completed_graph_only(self):
+        from ragbridge.owner_failed_parse_retry import record_terminal_retry_failure,terminal_queue_projection
+        from ragbridge.owner_queue_claim import verify_queue_claim
+        from ragbridge.owner_failed_parse_retry import terminal_postcommit_queue_projection
+        import hashlib,json
+        digest=lambda x:hashlib.sha256(json.dumps(x,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
+        p=self.issue();m=self.prepare(p);self.assertTrue(self.guard(p,m))
+        prior={E.path:{'id':OLD,'sha256':A}}|{f'f{i}.md':{'id':f'{i+20:032x}','sha256':f'{i+20:064x}'} for i in range(21)}
+        f={'dataset':D,'document':NEW,'source_sha':B,'task':TASK,'previous_log':LOG,'previous_run':1,'previous_event':98,'previous_event_sha':ERROR,'current_log':NEWLOG,'current_run':2,'current_event':99,'current_event_sha':'9'*64,'status':'FAILED','chunks':0,'index_rows':0,'queue_empty':True,'terminal':True,'principal_sha':'a'*64,'proof_sha':'b'*64}
+        receipt=record_terminal_retry_failure(self.j,f,prior,verify_native=lambda *_:f['proof_sha'],verify_graph=lambda *_:True)
+        generation=digest({'initial':prior});event=Event(D,'f0.md',prior['f0.md']['id'],prior['f0.md']['sha256'],'c'*64,generation);doc='4'*32
+        j=EventJournal(Path(self.temp.name).resolve(),event)
+        u=Observation(D,I,event.new_sha,event.old_sha,True,());v=Observation(D,I,event.new_sha,event.old_sha,True,((doc,event.new_sha,'UNSTART'),))
+        a=j.issue(observe=lambda:u,authorize=auth,now=lambda:10,max_seconds=300);j.consume(a,u,11,verify_authority=verify)
+        send_boundary(a,j,observe=lambda:u,now=lambda:12,min_budget=60,verify_authority=verify,send=lambda p,m:final_subprocess_guard(p,j,marker=m,verify_live=lambda:True,now=lambda:12,min_budget=60))
+        j.attest_upload(v,native_proof_sha='8'*64,independent=lambda *_:'8'*64)
+        a=j.issue(observe=lambda:v,authorize=auth,now=lambda:20,max_seconds=300,verify_upload=lambda *_:'8'*64);j.consume(a,v,21,verify_authority=verify,verify_upload=lambda *_:'8'*64)
+        send_boundary(a,j,observe=lambda:v,now=lambda:22,min_budget=60,verify_authority=verify,verify_upload=lambda *_:'8'*64,send=lambda p,m:final_subprocess_guard(p,j,marker=m,verify_live=lambda:True,now=lambda:22,min_budget=60))
+        graph=deepcopy(prior);graph[event.path]={'id':doc,'sha256':event.new_sha}
+        archive={x['id']:x['sha256'] for x in prior.values()}|{doc:event.new_sha}
+        rows=[{'id':d,'ingestion_status':'COMPLETED','chunk_count':43 if d==doc else 2,'name':event.native_name if d==doc else 'archived'} for d in archive]
+        failed={'id':NEW,'ingestion_status':'FAILED','chunk_count':0,'name':E.native_name};empty={'messages':0,'consumers':1,'tasks':[],'read_only':True}
+        native={'dataset':D,'old_id':event.old_id,'old_sha':event.old_sha,'new_id':doc,'new_sha':event.new_sha,'status':'COMPLETED','chunk_count':43};native['proof_sha']=digest({'event':event.key,'identity':I,'native':{'dataset':D,'document':doc,'source_sha':event.new_sha,'status':'COMPLETED','chunk_count':43},'old_sha':event.old_sha})
+        c={'event':event.key,'mode':'append','previous_generation':generation,'next_generation':digest({'previous':generation,'event':event.key}),'previous_graph':digest(prior),'next_graph':digest(graph),'native':native,'active_citations':digest({p:x['sha256'] for p,x in graph.items()}),'archive':digest(archive),'parse_attempt':j.read('parse_send_intent')['sha']}
+        j.record('citation',c);j.record('complete',{'candidate':c,'graph':graph});proof=j.read('complete')
+        with self.assertRaises(ValueError):terminal_queue_projection(dataset=D,graph=graph,archive=archive,journal=self.j,receipt=receipt,event=event,rows=rows+[failed],joined=empty)
+        def project(**overrides):
+            return terminal_postcommit_queue_projection(**(dict(dataset=D,graph=graph,archive=archive,journal=self.j,receipt=receipt,completed=j,complete_receipt=proof,current_identity=I,rows=rows+[failed],joined=empty)|overrides))
+        self.assertEqual(project(),rows)
+        self.assertTrue(verify_queue_claim(empty,phase='before_upload',dataset=D,document=None,native_rows=project()))
+        drift=deepcopy(graph);drift['f1.md']={'id':graph['f2.md']['id'],'sha256':graph['f2.md']['sha256']}
+        foreign=deepcopy(graph);foreign[event.path]={'id':event.old_id,'sha256':event.old_sha}
+        wrong=deepcopy(proof);wrong['value']['candidate']['parse_attempt']='0'*64
+        for bad in ({'graph':prior},{'graph':drift},{'graph':foreign},{'graph':graph|{'f1.md':None}},{'archive':archive|{doc:'0'*64}},{'current_identity':J},{'complete_receipt':wrong},{'completed':self.j},{'rows':rows},{'rows':rows+[failed,failed]},{'rows':rows+[failed,{'id':'6'*32,'ingestion_status':'FAILED','name':'foreign','chunk_count':0}]},{'rows':[x|{'chunk_count':42} if x['id']==doc else x for x in rows]+[failed]},{'joined':empty|{'messages':1,'tasks':[{'document':doc,'dataset':D,'task':'5'*32}]}}):
+            with self.assertRaises(ValueError):project(**bad)
+
 class ExactTerminalArchiveBindingTests(unittest.TestCase):
     def test_receipt_copy_is_valid_but_another_witness_or_modified_receipt_is_not(self):
         from ragbridge.owner_failed_parse_retry import TerminalArchiveBinding
