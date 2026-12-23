@@ -25,7 +25,9 @@ class Event:
             raise ValueError('event identity')
     @property
     def key(self):
-        return hashlib.sha256(json.dumps(vars(self),sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
+        fields=asdict(self)
+        if self.generation is None:fields.pop('generation')
+        return hashlib.sha256(json.dumps(fields,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
     @property
     def native_name(self):
         return 'sealed-increment-'+hashlib.sha256(self.path.encode()+b'\0'+self.new_sha.encode()).hexdigest()+'.md'
@@ -242,7 +244,7 @@ class EventJournal:
         key='recovery_upload' if permit.recovered is not None else permit.operation
         identity=self.maybe('event_identity')
         if identity is None:self.record('event_identity',asdict(self.event))
-        elif identity['value']!=asdict(self.event):raise ValueError('event identity changed')
+        elif Event(**identity['value'])!=self.event:raise ValueError('event identity changed')
         if permit.recovered is not None:
             proof=self.maybe('no_effect')
             if not proof or proof['value']!=asdict(permit.recovered):raise ValueError('durable no-effect required')
@@ -405,11 +407,14 @@ def final_subprocess_guard(permit,journal,*,marker,verify_live,now,min_budget):
     sent=journal.read(key+'_send_intent');intent=journal.read(key+'_intent');consumed=journal.read(key+'_permit')
     if sent['sha']!=marker or sent['value']['intent_sha']!=intent['sha'] or sent['value']['permit_sha']!=consumed['sha'] or consumed['value']['permit']!=asdict(permit) or journal.maybe(key+'_not_sent') is not None:
         return False
+    durable_min=sent['value']['minimum_budget']
+    if not type(durable_min) is int or not 1<=durable_min<=300:return False
     live=verify_live() is True
     t=now();remaining=permit.expires-t
     def held(reason,remaining,dispatch=None):
         journal.record(key+'_not_sent',{'intent_sha':intent['sha'],'dispatch_claim':sent['value']['dispatch_claim'],'send_intent_sha':marker,'native_dispatch_sha':dispatch,'remaining':remaining,'reason':reason,'native_send_invoked':False})
         return False
+    if min_budget<durable_min:return held('budget_binding_changed',remaining)
     if not live:return held('binding_changed',remaining)
     if remaining<min_budget:return held('insufficient_budget',remaining)
     actual=journal.record(key+'_native_dispatch',{'intent_sha':intent['sha'],'send_intent_sha':marker,'permit_sha':consumed['sha'],'minimum_budget':min_budget})
@@ -417,11 +422,11 @@ def final_subprocess_guard(permit,journal,*,marker,verify_live,now,min_budget):
     if remaining<min_budget:return held('insufficient_budget',remaining,actual)
     return True
 
-def curated_diff(dataset,active_graph,current,curated):
+def curated_diff(dataset,active_graph,current,curated,*,generation=None):
     """Deterministic read-only schedule diff. Never grants authority to new paths or deletion."""
     held={'status':'hold_scope','events':()}
     try:
-        if (not _hex(dataset,HEX32) or type(active_graph) is not dict or type(current) is not dict or
+        if (not _hex(dataset,HEX32) or (generation is not None and not _hex(generation,HEX64)) or type(active_graph) is not dict or type(current) is not dict or
                 type(curated) is not frozenset or not curated or set(active_graph)!=curated or set(current)!=curated):
             return held
         ids=set();events=[]
@@ -432,6 +437,6 @@ def curated_diff(dataset,active_graph,current,curated):
                     not isinstance(path,str) or not path.endswith('.md') or path.startswith('/') or '..' in path.split('/')):
                 return held
             ids.add(row['id'])
-            if current[path]!=row['sha256']:events.append(Event(dataset,path,row['id'],row['sha256'],current[path]))
+            if current[path]!=row['sha256']:events.append(Event(dataset,path,row['id'],row['sha256'],current[path],generation))
         return {'status':'changed' if events else 'no_change','events':tuple(events)}
     except (KeyError,TypeError,ValueError):return held

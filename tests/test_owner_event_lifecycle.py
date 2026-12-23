@@ -365,4 +365,29 @@ class ColdEventIdentity(unittest.TestCase):
         self.assertNotEqual(a.key,b.key)
         self.assertEqual(a.native_name,b.native_name)
 
+
+class FinalBudgetAndCompatibility(unittest.TestCase):
+    def test_actual_final_guard_cannot_lower_durable_minimum(self):
+        import tempfile
+        from pathlib import Path
+        from ragbridge.owner_event_lifecycle import EventJournal,final_subprocess_guard
+        o=Observation(D,I,B,A,True,());calls=[]
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            j=EventJournal(Path(tmp).resolve(),E);p=j.issue(observe=lambda:o,authorize=auth,now=lambda:0,max_seconds=90);j.consume(p,o,0,verify_authority=verify)
+            def stock(permit,marker):
+                ok=final_subprocess_guard(permit,j,marker=marker,verify_live=lambda:True,now=lambda:45,min_budget=1)
+                if ok:calls.append('sent')
+                return ok
+            self.assertFalse(send_boundary(p,j,verify_authority=verify,observe=lambda:o,now=lambda:0,min_budget=60,send=stock));self.assertEqual(calls,[])
+    def test_legacy_event_key_unchanged_and_explicit_curated_generation(self):
+        import hashlib,json
+        from ragbridge.owner_event_lifecycle import curated_diff
+        old={'dataset':D,'path':'placeholder.md','old_id':OLD,'old_sha':A,'new_sha':B}
+        self.assertEqual(E.key,hashlib.sha256(json.dumps(old,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest())
+        graph={'placeholder.md':{'id':OLD,'sha256':A}};live={'placeholder.md':B};paths=frozenset(graph)
+        self.assertEqual(curated_diff(D,graph,live,paths)['events'],(E,))
+        a=curated_diff(D,graph,live,paths,generation='1'*64)['events'][0]
+        b=curated_diff(D,graph,live,paths,generation='2'*64)['events'][0]
+        self.assertNotEqual(a.key,b.key);self.assertEqual(a.native_name,b.native_name)
+
 if __name__=='__main__':unittest.main()
