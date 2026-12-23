@@ -280,6 +280,46 @@ def terminal_queue_projection(*,dataset,graph,archive,journal,receipt,event,rows
         seen.add(task['task'])
     return [row.copy() for row in rows if row['id']!=held]
 
+def terminal_postcommit_queue_projection(*,dataset,graph,archive,journal,receipt,completed,complete_receipt,current_identity,rows,joined):
+    """The completed-event READ-ONLY check, never an admission or parse gate.
+
+    The ordinary queue projection must retain the old active row during an
+    in-flight event. After durable completion, reconstruct precisely that
+    predecessor using the immutable completed event and verify the sole
+    substitution. Only the independently quarantined row can be excluded.
+    A caller must separately observe actual source bodies/owner and named queue.
+    """
+    _need(type(completed) is EventJournal and completed.prior()=='verified' and complete_receipt==completed.read('complete') and _hex(current_identity,64))
+    event=completed.event
+    _need(type(event) is Event and event.dataset==dataset and type(journal) is EventJournal and event.path!=journal.event.path)
+    c=completed.read('citation')['value'];value=complete_receipt['value']
+    _need(type(value) is dict and set(value)=={'candidate','graph'} and value['candidate']==c and value['graph']==graph and type(c) is dict and set(c)=={'event','mode','previous_generation','next_generation','previous_graph','next_graph','native','active_citations','archive','parse_attempt'})
+    _need(c['event']==event.key and c['mode']=='append' and event.generation is not None and c['previous_generation']==event.generation and c['next_generation']==_digest({'previous':event.generation,'event':event.key}))
+    native=c['native'];_need(type(native) is dict and set(native)=={'dataset','old_id','old_sha','new_id','new_sha','status','chunk_count','proof_sha'})
+    doc=native['new_id']
+    _need((native['dataset'],native['old_id'],native['old_sha'],native['new_sha'])==(dataset,event.old_id,event.old_sha,event.new_sha) and doc!=event.old_id and _hex(doc,32) and native['status']=='COMPLETED' and type(native['chunk_count']) is int and native['chunk_count']>0 and native['proof_sha']==_digest({'event':event.key,'identity':current_identity,'native':{'dataset':dataset,'document':doc,'source_sha':event.new_sha,'status':'COMPLETED','chunk_count':native['chunk_count']},'old_sha':event.old_sha}))
+    _need(type(graph) is dict and len(graph)==22 and all(type(k) is str and type(v) is dict and set(v)=={'id','sha256'} and _hex(v['id'],32) and _hex(v['sha256'],64) for k,v in graph.items()) and graph.get(event.path)=={'id':doc,'sha256':event.new_sha} and len({x['id'] for x in graph.values()})==22 and event.old_id not in {x['id'] for x in graph.values()})
+    _need(type(archive) is dict and archive.get(event.old_id)==event.old_sha and archive.get(doc)==event.new_sha and c['archive']==_digest(archive) and c['next_graph']==_digest(graph) and c['active_citations']==_digest({p:x['sha256'] for p,x in graph.items()}))
+    prior={p:x.copy() for p,x in graph.items()};prior[event.path]={'id':event.old_id,'sha256':event.old_sha}
+    _need(c['previous_graph']==_digest(prior))
+    # Require exact actual upload and ordinary parse dispatch ancestry. A retry
+    # completion is a separate, explicitly verified route, not this helper.
+    _need(completed.read('event_identity')['value']==asdict(event) and not any(completed.maybe('parse_retry_'+phase) is not None for phase in ('issued','permit','intent','dispatch_claim','send_intent','native_dispatch','not_sent','completed')) and completed.maybe('parse_not_sent') is None)
+    upload=completed.read('upload_observation')['value'];actual=completed.native_upload_attempt()
+    _need(upload['native_id']==doc and upload['source_sha']==event.new_sha and upload['identity']==actual['identity']==current_identity and _hex(upload['native_proof_sha'],64) and all(upload[k]==actual[k] for k in ('intent_sha','send_sha','native_dispatch_sha')))
+    issued=completed.read('parse_issued');permit=completed.read('parse_permit');intent=completed.read('parse_intent');send=completed.read('parse_send_intent');dispatch=completed.read('parse_native_dispatch');claim=completed.read('parse_dispatch_claim')
+    p=permit['value']['permit'];a=issued['value']['authorization']
+    _need(issued['value']['permit']==p and (p['event_key'],p['identity'],p['operation'],p['native_id'])==(event.key,current_identity,'parse',doc) and (a['event_key'],a['identity'],a['operation'],a['native_id'])==(event.key,current_identity,'parse',doc) and _hex(a['authority_sha'],64))
+    _need(permit['value']['issued_sha']==issued['sha'] and intent['value']=={'permit_sha':permit['sha'],'issued_sha':issued['sha']} and claim['value']=={'permit_sha':permit['sha'],'intent_sha':intent['sha']} and send['value']=={'permit_sha':permit['sha'],'intent_sha':intent['sha'],'dispatch_claim':claim['sha'],'minimum_budget':send['value']['minimum_budget']} and dispatch['value']=={'intent_sha':intent['sha'],'send_intent_sha':send['sha'],'permit_sha':permit['sha'],'minimum_budget':send['value']['minimum_budget']} and c['parse_attempt']==send['sha'])
+    # Exact postcommit physical union: no pending new row or task at all.
+    _need(type(joined) is dict and joined=={'messages':0,'consumers':1,'tasks':[],'read_only':True} and type(joined['messages']) is int and type(joined['consumers']) is int)
+    _need(type(rows) in (list,tuple) and all(type(x) is dict for x in rows))
+    matches=[x for x in rows if x.get('id')==doc];_need(len(matches)==1 and matches[0].get('name')==event.native_name and matches[0].get('ingestion_status')=='COMPLETED' and type(matches[0].get('chunk_count')) is int and matches[0]['chunk_count']==native['chunk_count'])
+    projected=terminal_queue_projection(dataset=dataset,graph=prior,archive=archive,journal=journal,receipt=receipt,event=event,rows=rows,joined=joined)
+    _need({x['id'] for x in projected}==set(archive) and len(projected)==len(archive) and completed.read('complete')==complete_receipt and completed.read('citation')['value']==c)
+    return projected
+
+
 
 @dataclass(frozen=True, init=False)
 class TerminalArchiveBinding:
