@@ -1,7 +1,9 @@
 import unittest
-from ragbridge.owner_event_lifecycle import Event,Observation,Decision,NoEffect,decide,run_isolated,issue_permit
+from ragbridge.owner_event_lifecycle import Event,Observation,Decision,NoEffect,Permit,Authorization,send_boundary,decide,run_isolated,issue_permit
 D='a'*32; OLD='b'*32; NEW='c'*32; A='d'*64; B='e'*64; I='f'*64
 E=Event(D,'placeholder.md',OLD,A,B)
+def auth(e,o,d):return Authorization(e.key,o.identity,d.action,d.native_id,'1'*64)
+def verify(e,o,a):return a.authority_sha if a==Authorization(e.key,o.identity,a.operation,a.native_id,'1'*64) else None
 class Lifecycle(unittest.TestCase):
     def obs(self, **kw):
         return Observation(**(dict(dataset=D,identity=I,source_sha=B,old_sha=A,queue_empty=True,rows=())|kw))
@@ -108,18 +110,20 @@ class RecoveryPermit(unittest.TestCase):
         o=Observation(D,I,B,A,True,())
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
             j=EventJournal(Path(tmp).resolve(),E)
-            initial=issue_permit(E,observe=lambda:o,authorize=lambda *_:True,now=lambda:10,max_seconds=30)
-            first=j.consume(initial,o,11)
-            with self.assertRaises(FileExistsError):j.consume(initial,o,12)
-            intent=j.record('upload_intent',{'permit':first})
-            proof=j.record('native_observation',{'intent_sha':intent,'physical':'absent','queue_empty':True})
+            initial=j.issue(observe=lambda:o,authorize=auth,now=lambda:10,max_seconds=30)
+            first=j.consume(initial,o,11,verify_authority=verify)
+            with self.assertRaises(FileExistsError):j.consume(initial,o,12,verify_authority=verify)
+            intent=j.read('upload_intent')['sha']
+            send_boundary(initial,j,verify_authority=verify,observe=lambda:o,now=lambda:13,min_budget=5,send=lambda *_:None)
+            sent=j.read('upload_send_intent')['sha']
+            proof=j.record('native_observation',{'intent_sha':intent,'send_sha':sent,'identity':I,'physical':'absent','queue_empty':True})
             no=NoEffect(E.key,I,intent,proof,True,True)
-            recovery=issue_permit(E,observe=lambda:o,authorize=lambda *_:True,now=lambda:50,max_seconds=30,prior='upload_intent',no_effect=lambda *_:no)
-            with self.assertRaises(ValueError):j.consume(recovery,o,51)
+            with self.assertRaises(ValueError):j.issue(observe=lambda:o,authorize=auth,now=lambda:50,max_seconds=30,no_effect=lambda *_:no)
             j.attest_no_effect(no,independent=lambda e,p:p.native_proof_sha if e==E and p==no else None)
-            again=j.consume(recovery,o,52)
+            recovery=j.issue(observe=lambda:o,authorize=auth,now=lambda:50,max_seconds=30,no_effect=lambda *_:no)
+            again=j.consume(recovery,o,52,verify_authority=verify)
             self.assertNotEqual(first,again)
-            with self.assertRaises(FileExistsError):j.consume(recovery,o,53)
+            with self.assertRaises(FileExistsError):j.consume(recovery,o,53,verify_authority=verify)
             self.assertEqual(j.read('upload_intent')['sha'],intent)
     def test_actual_existing_upload_after_crash_no_second_upload(self):
         import tempfile
@@ -129,13 +133,15 @@ class RecoveryPermit(unittest.TestCase):
         actual=Observation(D,I,B,A,True,((NEW,B,'UNSTART'),))
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
             j=EventJournal(Path(tmp).resolve(),E)
-            first=issue_permit(E,observe=lambda:o,authorize=lambda *_:True,now=lambda:10,max_seconds=30)
-            j.consume(first,o,11);j.record('upload_intent',{'permit':'1'*64})
+            first=j.issue(observe=lambda:o,authorize=auth,now=lambda:10,max_seconds=30)
+            j.consume(first,o,11,verify_authority=verify);send_boundary(first,j,verify_authority=verify,observe=lambda:o,now=lambda:12,min_budget=5,send=lambda *_:None)
             recovered=EventJournal(Path(tmp).resolve(),E)
             self.assertEqual(decide(E,actual,prior='upload_intent'),Decision('parse',NEW))
-            permit=issue_permit(E,observe=lambda:actual,authorize=lambda *_:True,now=lambda:100,max_seconds=30,prior='upload_intent')
-            self.assertEqual(permit.operation,'parse');recovered.consume(permit,actual,101)
-            with self.assertRaises(FileExistsError):recovered.consume(permit,actual,102)
+            with self.assertRaises(ValueError):recovered.issue(observe=lambda:actual,authorize=auth,now=lambda:100,max_seconds=30)
+            recovered.attest_upload(actual,native_proof_sha='2'*64,independent=lambda *_:'2'*64)
+            permit=recovered.issue(observe=lambda:actual,authorize=auth,now=lambda:100,max_seconds=30,verify_upload=lambda *_:'2'*64)
+            self.assertEqual(permit.operation,'parse');recovered.consume(permit,actual,101,verify_authority=verify,verify_upload=lambda *_:'2'*64)
+            with self.assertRaises(FileExistsError):recovered.consume(permit,actual,102,verify_authority=verify,verify_upload=lambda *_:'2'*64)
 
 class SendBoundary(unittest.TestCase):
     def test_actual_555s_old_lease_cannot_send_with_45s_remaining(self):
@@ -148,9 +154,9 @@ class SendBoundary(unittest.TestCase):
             p=issue_permit(E,observe=lambda:o,authorize=lambda *_:True,now=lambda:0,max_seconds=300)
             # Reproduce old whole-window arithmetic without permitting a 600-second new item lease.
             self.assertFalse(p.valid(E,o,555))
-            p=issue_permit(E,observe=lambda:o,authorize=lambda *_:True,now=lambda:545,max_seconds=55)
-            j.consume(p,o,546)
-            result=send_boundary(p,j,observe=lambda:o,now=lambda:555,min_budget=60,send=lambda *_:calls.append('sent'))
+            p=j.issue(observe=lambda:o,authorize=auth,now=lambda:545,max_seconds=55)
+            j.consume(p,o,546,verify_authority=verify)
+            result=send_boundary(p,j,verify_authority=verify,observe=lambda:o,now=lambda:555,min_budget=60,send=lambda *_:calls.append('sent'))
             self.assertEqual(result['status'],'not_sent_insufficient_budget');self.assertEqual(calls,[])
             self.assertEqual(j.read('upload_not_sent')['value']['remaining'],45)
     def test_item_minted_after_slow_555_preflight_sends_with_margin(self):
@@ -161,11 +167,11 @@ class SendBoundary(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
             j=EventJournal(Path(tmp).resolve(),E);clock=[0]
             def observe():clock[0]=555;return o
-            p=issue_permit(E,observe=observe,authorize=lambda *_:True,now=lambda:clock[0],max_seconds=90)
-            j.consume(p,o,556)
-            result=send_boundary(p,j,observe=lambda:o,now=lambda:557,min_budget=60,send=lambda *_:calls.append('sent') or {'status':'accepted'})
+            p=j.issue(observe=observe,authorize=auth,now=lambda:clock[0],max_seconds=90)
+            j.consume(p,o,556,verify_authority=verify)
+            result=send_boundary(p,j,verify_authority=verify,observe=lambda:o,now=lambda:557,min_budget=60,send=lambda *_:calls.append('sent') or {'status':'accepted'})
             self.assertEqual(result['status'],'accepted');self.assertEqual(calls,['sent'])
-            with self.assertRaises(FileExistsError):send_boundary(p,j,observe=lambda:o,now=lambda:558,min_budget=60,send=lambda *_:calls.append('duplicate'))
+            with self.assertRaises(FileExistsError):send_boundary(p,j,verify_authority=verify,observe=lambda:o,now=lambda:558,min_budget=60,send=lambda *_:calls.append('duplicate'))
             self.assertEqual(calls,['sent'])
 
 class OrdinaryPriority(unittest.TestCase):
@@ -223,5 +229,50 @@ class ScheduledDiff(unittest.TestCase):
         self.assertEqual(v,{'status':'changed','events':(E,)})
         for live in ({'placeholder.md':B},{'placeholder.md':B,'second.md':B,'outside.md':A}):
             self.assertEqual(curated_diff(D,graph,live,bound),{'status':'hold_scope','events':()})
+
+
+class DurableAuthority(unittest.TestCase):
+    def test_manual_permit_and_parse_without_owned_upload_rejected(self):
+        import tempfile
+        from pathlib import Path
+        from ragbridge.owner_event_lifecycle import EventJournal
+        o=Observation(D,I,B,A,True,())
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            j=EventJournal(Path(tmp).resolve(),E)
+            with self.assertRaises(ValueError):j.consume(Permit(E.key,I,99,'upload',None),o,1)
+            actual=Observation(D,I,B,A,True,((NEW,B,'UNSTART'),))
+            with self.assertRaises(ValueError):j.consume(Permit(E.key,I,99,'parse',NEW),actual,1)
+
+
+    def test_crash_after_send_intent_never_becomes_fresh_event(self):
+        import tempfile
+        from pathlib import Path
+        from ragbridge.owner_event_lifecycle import EventJournal
+        o=Observation(D,I,B,A,True,())
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            j=EventJournal(Path(tmp).resolve(),E)
+            p=j.issue(observe=lambda:o,authorize=auth,now=lambda:20,max_seconds=90)
+            with self.assertRaises(ValueError):j.consume(p,o,21,verify_authority=lambda *_:None)
+            j.consume(p,o,21,verify_authority=verify)
+            def lost(*_):raise TimeoutError()
+            with self.assertRaises(TimeoutError):send_boundary(p,j,verify_authority=verify,observe=lambda:o,now=lambda:22,min_budget=30,send=lost)
+            j=EventJournal(Path(tmp).resolve(),E)
+            self.assertEqual(j.prior(),'upload_intent')
+            with self.assertRaises(ValueError):j.issue(observe=lambda:o,authorize=auth,now=lambda:100,max_seconds=30)
+            fake=NoEffect(E.key,I,'0'*64,'2'*64,True,True)
+            with self.assertRaises((ValueError,FileNotFoundError)):j.attest_no_effect(fake,independent=lambda *_:'2'*64)
+
+
+    def test_not_sent_row_cannot_be_attributed_to_attempt(self):
+        import tempfile
+        from pathlib import Path
+        from ragbridge.owner_event_lifecycle import EventJournal
+        o=Observation(D,I,B,A,True,());actual=Observation(D,I,B,A,True,((NEW,B,'UNSTART'),))
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            j=EventJournal(Path(tmp).resolve(),E)
+            p=j.issue(observe=lambda:o,authorize=auth,now=lambda:20,max_seconds=30)
+            j.consume(p,o,21,verify_authority=verify)
+            send_boundary(p,j,verify_authority=verify,observe=lambda:o,now=lambda:25,min_budget=30,send=lambda *_:self.fail('not sent'))
+            with self.assertRaises(ValueError):j.attest_upload(actual,native_proof_sha='2'*64,independent=lambda *_:'2'*64)
 
 if __name__=='__main__':unittest.main()

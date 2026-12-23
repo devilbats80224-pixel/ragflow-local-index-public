@@ -44,6 +44,14 @@ class Decision:
     native_id:str|None
 
 @dataclass(frozen=True)
+class Authorization:
+    event_key:str
+    identity:str
+    operation:str
+    native_id:str|None
+    authority_sha:str
+
+@dataclass(frozen=True)
 class NoEffect:
     """Must be provided by independent, actual native observer and explicit scope authorizer."""
     event_key:str
@@ -138,7 +146,7 @@ class EventJournal:
             raise ValueError('journal directory')
         self.root=root;self.event=event;self.identity=(info.st_dev,info.st_ino)
     def _name(self,phase):
-        if phase not in ('upload_intent','parse_intent','native_observation','citation','no_effect','complete','hold','upload_permit','parse_permit','recovery_upload_permit','upload_send_intent','parse_send_intent','recovery_upload_send_intent','upload_not_sent','parse_not_sent','recovery_upload_not_sent'):
+        if phase not in ('upload_intent','parse_intent','native_observation','citation','no_effect','complete','hold','upload_permit','parse_permit','recovery_upload_permit','upload_send_intent','parse_send_intent','recovery_upload_send_intent','upload_not_sent','parse_not_sent','recovery_upload_not_sent','upload_issued','parse_issued','recovery_upload_issued','recovery_upload_intent','upload_observation'):
             raise ValueError('journal phase')
         return self.event.key+'-'+phase+'.json'
     def _directory(self):
@@ -179,22 +187,76 @@ class EventJournal:
                 raise ValueError('journal receipt mismatch')
             return {'sha':hashlib.sha256(raw).hexdigest(),'value':z['value']}
         finally:os.close(fd)
-    def consume(self,permit,observation,now):
-        """Unique operation permit consumption BEFORE the native attempt; no replay."""
+    def maybe(self,phase):
+        try:return self.read(phase)
+        except FileNotFoundError:return None
+    def prior(self):
+        # A torn/consumed but not sent permit is never reclassified as a new event.
+        if self.maybe('complete'):return 'verified'
+        if any(self.maybe(k) for k in ('parse_issued','parse_permit','parse_intent','parse_send_intent')):return 'parse_intent'
+        if any(self.maybe(k) for k in ('upload_issued','upload_permit','upload_intent','upload_send_intent','recovery_upload_issued','recovery_upload_permit','recovery_upload_intent','recovery_upload_send_intent')):return 'upload_intent'
+        return None
+    def issue(self,*,observe,authorize,now,max_seconds,no_effect=None,verify_upload=None):
+        """Only this durable issuance may be consumed. Authorization binds actual event and operation."""
+        prior=self.prior()
+        captured={}
+        def attest(event,obs,decision):
+            receipt=authorize(event,obs,decision)
+            if type(receipt) is not Authorization or receipt.event_key!=event.key or receipt.identity!=obs.identity or receipt.operation!=decision.action or receipt.native_id!=decision.native_id or not _hex(receipt.authority_sha,HEX64):return False
+            if decision.action=='parse':
+                if not self.owned_upload(obs,decision.native_id,verify_upload):return False
+            captured['receipt']=receipt
+            return True
+        permit=issue_permit(self.event,observe=observe,authorize=attest,now=now,max_seconds=max_seconds,prior=prior,no_effect=no_effect)
+        key='recovery_upload' if permit.recovered is not None else permit.operation
+        if permit.recovered is not None:
+            proof=self.maybe('no_effect')
+            if not proof or proof['value']!=asdict(permit.recovered):raise ValueError('durable no-effect required')
+        self.record(key+'_issued',{'permit':asdict(permit),'authorization':asdict(captured['receipt'])})
+        return permit
+    def consume(self,permit,observation,now,*,verify_authority=None,verify_upload=None):
+        """Unique durable issued operation consumed BEFORE native intent; never replay."""
         if type(permit) is not Permit or not permit.valid(self.event,observation,now):
             raise ValueError('expired or changed permit')
-        if permit.recovered is None:return self.record(permit.operation+'_permit',asdict(permit))
-        if permit.operation!='upload' or permit.recovered.event_key!=self.event.key or permit.recovered.identity!=observation.identity:
-            raise ValueError('recovery permit binding')
-        try:prior=self.read('no_effect')
-        except FileNotFoundError:raise ValueError('no durable reconciliation') from None
-        if prior['value']!=asdict(permit.recovered):raise ValueError('recovery receipt mismatch')
-        return self.record('recovery_upload_permit',asdict(permit))
+        key='recovery_upload' if permit.recovered is not None else permit.operation
+        issued=self.maybe(key+'_issued')
+        if not issued or issued['value']['permit']!=asdict(permit):
+            raise ValueError('unissued permit')
+        authority=Authorization(**issued['value']['authorization'])
+        if (authority.event_key!=self.event.key or authority.identity!=observation.identity or authority.operation!=permit.operation or authority.native_id!=permit.native_id or not _hex(authority.authority_sha,HEX64) or not callable(verify_authority) or verify_authority(self.event,observation,authority)!=authority.authority_sha):
+            raise ValueError('independent authority readback required')
+        if permit.operation=='parse':
+            if not self.owned_upload(observation,permit.native_id,verify_upload):raise ValueError('unproved upload ancestry')
+        if permit.recovered is not None:
+            prior=self.maybe('no_effect')
+            if not prior or prior['value']!=asdict(permit.recovered):raise ValueError('recovery receipt mismatch')
+        permit_sha=self.record(key+'_permit',{'permit':asdict(permit),'issued_sha':issued['sha']})
+        self.record(key+'_intent',{'permit_sha':permit_sha,'issued_sha':issued['sha']})
+        return permit_sha
+    def owned_upload(self,obs,doc,verify):
+        evidence=self.maybe('upload_observation')
+        if not evidence or not callable(verify) or not _valid(self.event,obs) or len(obs.rows)!=1:return False
+        x=evidence['value'];key='recovery_upload' if self.maybe('recovery_upload_send_intent') else 'upload'
+        intent=self.maybe(key+'_intent');sent=self.maybe(key+'_send_intent')
+        return (intent is not None and sent is not None and x.get('intent_sha')==intent['sha'] and x.get('send_sha')==sent['sha'] and x.get('native_id')==doc==obs.rows[0][0] and x.get('source_sha')==self.event.new_sha==obs.rows[0][1] and x.get('identity')==obs.identity and _hex(x.get('native_proof_sha'),HEX64) and verify(self.event,obs,x.copy())==x['native_proof_sha'])
+    def attest_upload(self,observation,*,native_proof_sha,independent):
+        if not _valid(self.event,observation) or len(observation.rows)!=1 or not _hex(native_proof_sha,HEX64):
+            raise ValueError('owned upload observation')
+        doc,sha,status=observation.rows[0]
+        if sha!=self.event.new_sha or doc==self.event.old_id:raise ValueError('owned upload identity')
+        key='recovery_upload' if self.maybe('recovery_upload_send_intent') else 'upload'
+        intent=self.read(key+'_intent');sent=self.read(key+'_send_intent');permit=self.read(key+'_permit')
+        if self.maybe(key+'_not_sent') or sent['value']['intent_sha']!=intent['sha'] or intent['value']['permit_sha']!=permit['sha'] or permit['value']['permit']['identity']!=observation.identity:
+            raise ValueError('native upload not attributable to this attempt')
+        evidence={'intent_sha':intent['sha'],'send_sha':sent['sha'],'native_id':doc,'source_sha':sha,'status':status,'identity':observation.identity,'native_proof_sha':native_proof_sha}
+        if independent(self.event,observation,evidence.copy())!=native_proof_sha:raise ValueError('independent native upload proof')
+        return self.record('upload_observation',evidence)
     def attest_no_effect(self,proof,*,independent):
         if type(proof) is not NoEffect or proof.event_key!=self.event.key or proof.queue_empty is not True or proof.authorized_continuation is not True or not all(_hex(x,HEX64) for x in (proof.identity,proof.native_proof_sha,proof.prior_intent_sha)):
             raise ValueError('no-effect proof shape')
-        intent=self.read('upload_intent');native=self.read('native_observation')
-        if intent['sha']!=proof.prior_intent_sha or native['sha']!=proof.native_proof_sha or native['value']!={'intent_sha':intent['sha'],'physical':'absent','queue_empty':True} or independent(self.event,proof)!=proof.native_proof_sha:
+        intent=self.read('upload_intent');sent=self.read('upload_send_intent');native=self.read('native_observation');permit=self.read('upload_permit')
+        if sent['value']['intent_sha']!=intent['sha'] or intent['value']['permit_sha']!=permit['sha'] or permit['value']['permit']['identity']!=proof.identity:raise ValueError('no-effect attempt ancestry')
+        if intent['sha']!=proof.prior_intent_sha or native['sha']!=proof.native_proof_sha or native['value']!={'intent_sha':intent['sha'],'send_sha':sent['sha'],'identity':proof.identity,'physical':'absent','queue_empty':True} or independent(self.event,proof)!=proof.native_proof_sha:
             raise ValueError('independent no-effect proof required')
         return self.record('no_effect',asdict(proof))
 
@@ -262,7 +324,7 @@ class OwnerRequestRouter:
         t=self._thread
         if t is not None:t.join(timeout)
 
-def send_boundary(permit,journal,*,observe,now,min_budget,send):
+def send_boundary(permit,journal,*,observe,now,min_budget,send,verify_authority,verify_upload=None):
     """Consume durable per-item permit once. Prove remaining budget immediately before dispatch.
     A not-sent receipt is valid only when this function never invoked native send.
     Ambiguous transport failure is never converted to not-sent or an automatic retry.
@@ -271,11 +333,15 @@ def send_boundary(permit,journal,*,observe,now,min_budget,send):
         raise ValueError('send boundary')
     key='recovery_upload' if permit.recovered is not None else permit.operation
     saved=journal.read(key+'_permit')
-    if saved['value']!=asdict(permit):raise ValueError('permit receipt mismatch')
-    marker=journal.record(key+'_send_intent',{'permit_sha':saved['sha'],'minimum_budget':min_budget})
+    if saved['value']['permit']!=asdict(permit):raise ValueError('permit receipt mismatch')
+    intent=journal.read(key+'_intent')
+    if intent['value']['permit_sha']!=saved['sha']:raise ValueError('native intent mismatch')
+    marker=journal.record(key+'_send_intent',{'permit_sha':saved['sha'],'intent_sha':intent['sha'],'minimum_budget':min_budget})
     obs=observe();t=now()
     margin=permit.expires-t
-    if not permit.valid(journal.event,obs,t) or margin<min_budget:
+    issued=journal.read(key+'_issued');authority=Authorization(**issued['value']['authorization'])
+    if issued['sha']!=saved['value']['issued_sha'] or authority.event_key!=journal.event.key or authority.identity!=obs.identity or authority.operation!=permit.operation or authority.native_id!=permit.native_id or not _hex(authority.authority_sha,HEX64):raise ValueError('send authority ancestry')
+    if not permit.valid(journal.event,obs,t) or margin<min_budget or verify_authority(journal.event,obs,authority)!=authority.authority_sha or (permit.operation=='parse' and not journal.owned_upload(obs,permit.native_id,verify_upload)):
         journal.record(key+'_not_sent',{'intent_sha':marker,'remaining':margin,'reason':'insufficient_budget' if margin<min_budget else 'binding_changed','native_send_invoked':False})
         return {'status':'not_sent_insufficient_budget' if margin<min_budget else 'not_sent_binding_changed','native_send_invoked':False}
     return send(permit,marker)
