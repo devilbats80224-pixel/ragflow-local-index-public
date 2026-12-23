@@ -149,7 +149,7 @@ class EventJournal:
             raise ValueError('journal directory')
         self.root=root;self.event=event;self.identity=(info.st_dev,info.st_ino)
     def _name(self,phase):
-        if phase not in ('upload_intent','parse_intent','native_observation','citation','no_effect','complete','hold','upload_permit','parse_permit','recovery_upload_permit','upload_send_intent','parse_send_intent','recovery_upload_send_intent','upload_not_sent','parse_not_sent','recovery_upload_not_sent','upload_issued','parse_issued','recovery_upload_issued','recovery_upload_intent','upload_observation','upload_dispatch_claim','parse_dispatch_claim','recovery_upload_dispatch_claim','upload_native_dispatch','parse_native_dispatch','recovery_upload_native_dispatch','event_identity','reuse_authority'):
+        if phase not in ('upload_intent','parse_intent','native_observation','citation','no_effect','complete','hold','upload_permit','parse_permit','recovery_upload_permit','upload_send_intent','parse_send_intent','recovery_upload_send_intent','upload_not_sent','parse_not_sent','recovery_upload_not_sent','upload_issued','parse_issued','recovery_upload_issued','recovery_upload_intent','upload_observation','upload_dispatch_claim','parse_dispatch_claim','recovery_upload_dispatch_claim','upload_native_dispatch','parse_native_dispatch','recovery_upload_native_dispatch','event_identity','reuse_authority','parse_retry_issued','parse_retry_permit','parse_retry_intent','parse_retry_dispatch_claim','parse_retry_send_intent','parse_retry_transport_claim','parse_retry_native_dispatch','parse_retry_not_sent','parse_retry_completed'):
             raise ValueError('journal phase')
         return self.event.key+'-'+phase+'.json'
     def _directory(self):
@@ -351,6 +351,9 @@ class StepCoordinator:
         try:
             prior=journal.prior()
             if not self._held or self._held_event!=event.key or self._held_graph is None or prior not in ('parse_intent','verified'):return hold
+            # A failed-parse continuation must never cite the ORIGINAL failed
+            # attempt through the legacy completed-reconciliation route.
+            if any(journal.maybe('parse_retry_'+phase) is not None for phase in ('issued','permit','intent','dispatch_claim','send_intent','transport_claim','native_dispatch','not_sent','completed')):return hold
             already_verified=prior=='verified'
             if already_verified:
                 # Callback may have atomically completed before a later readback
@@ -404,6 +407,55 @@ class StepCoordinator:
             return result
         except (AssertionError,TimeoutError,OSError,ValueError,RuntimeError,TypeError,KeyError,AttributeError):
             return hold
+        finally:self._lock.release()
+
+    def reconcile_failed_retry_completed(self,event,journal,*,observe,record_retry_completion,verify_retry,native_proof,verify_native,reconcile_readonly,verify_complete):
+        """A consumed retry may complete after lost ACK; clear only after exact
+        same-task new-run receipt, native source and sole graph replacement.
+        No native send, new permit, flag-only reset or repeated citation callback.
+        """
+        from ragbridge.owner_failed_parse_retry import RetryPermit,retry_completion_receipt
+        hold={'status':'hold_ambiguous','no_retry':True,'native_writes':0}
+        if type(event) is not Event or type(journal) is not EventJournal or journal.event!=event or not all(callable(x) for x in (observe,record_retry_completion,verify_retry,native_proof,verify_native,reconcile_readonly,verify_complete)):
+            return hold
+        with self._state:
+            if self._ordinary_waiters or not self._lock.acquire(blocking=False):return {'status':'busy_owner_item','native_writes':0}
+        try:
+            prior=journal.prior()
+            if not self._held or self._held_event!=event.key or self._held_graph is None or prior not in ('parse_intent','verified'):return hold
+            p=RetryPermit(**journal.read('parse_retry_issued')['value']['permit'])
+            if p.event_key!=event.key or journal.maybe('parse_retry_native_dispatch') is None or journal.maybe('parse_retry_not_sent') is not None:return hold
+            already_verified=prior=='verified'
+            if not already_verified:
+                o=observe()
+                if not _valid(event,o) or o.identity!=p.identity or o.queue_empty is not True or o.rows!=((p.document,event.new_sha,'COMPLETED'),):return hold
+                # This callback can only record the independently observed
+                # completed same-task run. No permit/send/retry operation.
+                marker=record_retry_completion(event,o)
+                receipt=retry_completion_receipt(journal)
+                if marker!=receipt['value']['send_intent_sha'] or verify_retry(event,receipt)!=receipt['sha']:return hold
+                attested=native_proof(event,o)
+                if type(attested) is not dict or attested.get('native_id')!=p.document or attested.get('source_sha')!=event.new_sha or not _hex(attested.get('proof_sha'),HEX64):return hold
+                native=attested['native_observation'];chunks=receipt['value']['chunks']
+                if native!={'dataset':event.dataset,'old_id':event.old_id,'old_sha':event.old_sha,'new_id':p.document,'new_sha':event.new_sha,'status':'COMPLETED','chunk_count':chunks,'proof_sha':attested['proof_sha']} or type(chunks) is not int or chunks<=0:return hold
+                if verify_native(event,o,attested)!=attested['proof_sha'] or observe()!=o:return hold
+                result=reconcile_readonly(event,o,attested)
+                if type(result) is not dict or result.get('status')!='verified_active_event' or type(result.get('native_writes')) is not int or result['native_writes']!=0 or not _hex(result.get('graph'),HEX64):return hold
+                citation=journal.read('citation')['value'];complete=journal.read('complete')['value']
+            else:
+                receipt=retry_completion_receipt(journal)
+                if verify_retry(event,receipt)!=receipt['sha']:return hold
+                citation=journal.read('citation')['value'];complete=journal.read('complete')['value'];native=citation['native']
+                result={'status':'verified_active_event','native_writes':0,'graph':citation['next_graph']}
+            x=receipt['value'];chunks=x['chunks'];graph=complete['graph']
+            if native!={'dataset':event.dataset,'old_id':event.old_id,'old_sha':event.old_sha,'new_id':p.document,'new_sha':event.new_sha,'status':'COMPLETED','chunk_count':chunks,'proof_sha':native['proof_sha']} or not _hex(native['proof_sha'],HEX64):return hold
+            if complete['candidate']!=citation or citation['event']!=event.key or citation['mode']!='append' or citation['native']!=native or citation['parse_attempt']!=x['send_intent_sha'] or citation['next_graph']!=result['graph'] or not _hex(citation['active_citations'],HEX64) or not _hex(citation['archive'],HEX64):return hold
+            expected=self._held_graph.copy();expected[event.path]={'id':p.document,'sha256':event.new_sha}
+            if graph!=expected or len(graph)!=22 or len({v['id'] for v in graph.values()})!=22 or event.old_id in {v['id'] for v in graph.values()} or hashlib.sha256(json.dumps(graph,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()!=result['graph']:return hold
+            if verify_complete(event,result,receipt)!=result['graph']:return hold
+            self._held=False;self._held_event=None;self._held_graph=None
+            return result
+        except (AssertionError,TimeoutError,OSError,ValueError,RuntimeError,TypeError,KeyError,AttributeError):return hold
         finally:self._lock.release()
 
 class OwnerRequestRouter:
