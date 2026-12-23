@@ -275,4 +275,53 @@ class DurableAuthority(unittest.TestCase):
             send_boundary(p,j,verify_authority=verify,observe=lambda:o,now=lambda:25,min_budget=30,send=lambda *_:self.fail('not sent'))
             with self.assertRaises(ValueError):j.attest_upload(actual,native_proof_sha='2'*64,independent=lambda *_:'2'*64)
 
+
+class FinalClockBoundary(unittest.TestCase):
+    def test_slow_authority_callback_reduces_margin_before_native_upload(self):
+        import tempfile
+        from pathlib import Path
+        from ragbridge.owner_event_lifecycle import EventJournal
+        o=Observation(D,I,B,A,True,());clock=[0];calls=[]
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            j=EventJournal(Path(tmp).resolve(),E)
+            p=j.issue(observe=lambda:o,authorize=auth,now=lambda:0,max_seconds=90)
+            j.consume(p,o,0,verify_authority=verify)
+            def slow(e,o,a):clock[0]=45;return verify(e,o,a)
+            result=send_boundary(p,j,verify_authority=slow,observe=lambda:o,now=lambda:clock[0],min_budget=60,send=lambda *_:calls.append('sent'))
+            self.assertEqual(result['status'],'not_sent_insufficient_budget');self.assertEqual(calls,[])
+            self.assertEqual(j.read('upload_not_sent')['value']['remaining'],45)
+            self.assertIsNone(j.maybe('upload_send_intent'))
+    def test_slow_owned_upload_callback_reduces_margin_before_parse(self):
+        import tempfile
+        from pathlib import Path
+        from ragbridge.owner_event_lifecycle import EventJournal
+        o=Observation(D,I,B,A,True,());actual=Observation(D,I,B,A,True,((NEW,B,'UNSTART'),));clock=[100];calls=[]
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            j=EventJournal(Path(tmp).resolve(),E)
+            p=j.issue(observe=lambda:o,authorize=auth,now=lambda:0,max_seconds=90)
+            j.consume(p,o,0,verify_authority=verify)
+            send_boundary(p,j,verify_authority=verify,observe=lambda:o,now=lambda:1,min_budget=60,send=lambda *_:None)
+            j.attest_upload(actual,native_proof_sha='2'*64,independent=lambda *_:'2'*64)
+            p=j.issue(observe=lambda:actual,authorize=auth,now=lambda:100,max_seconds=90,verify_upload=lambda *_:'2'*64)
+            j.consume(p,actual,100,verify_authority=verify,verify_upload=lambda *_:'2'*64)
+            def slow(*_):clock[0]=145;return '2'*64
+            result=send_boundary(p,j,verify_authority=verify,verify_upload=slow,observe=lambda:actual,now=lambda:clock[0],min_budget=60,send=lambda *_:calls.append('sent'))
+            self.assertEqual(result['status'],'not_sent_insufficient_budget');self.assertEqual(calls,[])
+            self.assertEqual(j.read('parse_not_sent')['value']['remaining'],45)
+            self.assertIsNone(j.maybe('parse_send_intent'))
+
+
+    def test_persistence_delay_after_send_intent_also_never_sends(self):
+        import tempfile
+        from pathlib import Path
+        from ragbridge.owner_event_lifecycle import EventJournal
+        o=Observation(D,I,B,A,True,());calls=[];clock=iter([0,45])
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            j=EventJournal(Path(tmp).resolve(),E)
+            p=j.issue(observe=lambda:o,authorize=auth,now=lambda:0,max_seconds=90)
+            j.consume(p,o,0,verify_authority=verify)
+            out=send_boundary(p,j,verify_authority=verify,observe=lambda:o,now=lambda:next(clock),min_budget=60,send=lambda *_:calls.append('sent'))
+            self.assertEqual(out['status'],'not_sent_insufficient_budget');self.assertEqual(calls,[])
+            self.assertEqual(j.read('upload_not_sent')['value']['send_intent_sha'],j.read('upload_send_intent')['sha'])
+
 if __name__=='__main__':unittest.main()

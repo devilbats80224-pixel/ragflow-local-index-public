@@ -146,7 +146,7 @@ class EventJournal:
             raise ValueError('journal directory')
         self.root=root;self.event=event;self.identity=(info.st_dev,info.st_ino)
     def _name(self,phase):
-        if phase not in ('upload_intent','parse_intent','native_observation','citation','no_effect','complete','hold','upload_permit','parse_permit','recovery_upload_permit','upload_send_intent','parse_send_intent','recovery_upload_send_intent','upload_not_sent','parse_not_sent','recovery_upload_not_sent','upload_issued','parse_issued','recovery_upload_issued','recovery_upload_intent','upload_observation'):
+        if phase not in ('upload_intent','parse_intent','native_observation','citation','no_effect','complete','hold','upload_permit','parse_permit','recovery_upload_permit','upload_send_intent','parse_send_intent','recovery_upload_send_intent','upload_not_sent','parse_not_sent','recovery_upload_not_sent','upload_issued','parse_issued','recovery_upload_issued','recovery_upload_intent','upload_observation','upload_dispatch_claim','parse_dispatch_claim','recovery_upload_dispatch_claim'):
             raise ValueError('journal phase')
         return self.event.key+'-'+phase+'.json'
     def _directory(self):
@@ -245,8 +245,9 @@ class EventJournal:
         doc,sha,status=observation.rows[0]
         if sha!=self.event.new_sha or doc==self.event.old_id:raise ValueError('owned upload identity')
         key='recovery_upload' if self.maybe('recovery_upload_send_intent') else 'upload'
+        if self.maybe(key+'_not_sent'):raise ValueError('native upload was not sent')
         intent=self.read(key+'_intent');sent=self.read(key+'_send_intent');permit=self.read(key+'_permit')
-        if self.maybe(key+'_not_sent') or sent['value']['intent_sha']!=intent['sha'] or intent['value']['permit_sha']!=permit['sha'] or permit['value']['permit']['identity']!=observation.identity:
+        if sent['value']['intent_sha']!=intent['sha'] or intent['value']['permit_sha']!=permit['sha'] or permit['value']['permit']['identity']!=observation.identity:
             raise ValueError('native upload not attributable to this attempt')
         evidence={'intent_sha':intent['sha'],'send_sha':sent['sha'],'native_id':doc,'source_sha':sha,'status':status,'identity':observation.identity,'native_proof_sha':native_proof_sha}
         if independent(self.event,observation,evidence.copy())!=native_proof_sha:raise ValueError('independent native upload proof')
@@ -325,9 +326,9 @@ class OwnerRequestRouter:
         if t is not None:t.join(timeout)
 
 def send_boundary(permit,journal,*,observe,now,min_budget,send,verify_authority,verify_upload=None):
-    """Consume durable per-item permit once. Prove remaining budget immediately before dispatch.
+    """Consume one dispatch slot, then revalidate all authority and TIME at send.
     A not-sent receipt is valid only when this function never invoked native send.
-    Ambiguous transport failure is never converted to not-sent or an automatic retry.
+    Ambiguous transport failure is never converted to not-sent or automatic retry.
     """
     if type(permit) is not Permit or type(journal) is not EventJournal or not type(min_budget) is int or not 1<=min_budget<=300:
         raise ValueError('send boundary')
@@ -336,14 +337,28 @@ def send_boundary(permit,journal,*,observe,now,min_budget,send,verify_authority,
     if saved['value']['permit']!=asdict(permit):raise ValueError('permit receipt mismatch')
     intent=journal.read(key+'_intent')
     if intent['value']['permit_sha']!=saved['sha']:raise ValueError('native intent mismatch')
-    marker=journal.record(key+'_send_intent',{'permit_sha':saved['sha'],'intent_sha':intent['sha'],'minimum_budget':min_budget})
-    obs=observe();t=now()
-    margin=permit.expires-t
+    # Claim the dispatch path exclusively before any potentially slow callback.
+    # This is not evidence that anything was sent.
+    claim=journal.record(key+'_dispatch_claim',{'permit_sha':saved['sha'],'intent_sha':intent['sha']})
+    obs=observe()
     issued=journal.read(key+'_issued');authority=Authorization(**issued['value']['authorization'])
     if issued['sha']!=saved['value']['issued_sha'] or authority.event_key!=journal.event.key or authority.identity!=obs.identity or authority.operation!=permit.operation or authority.native_id!=permit.native_id or not _hex(authority.authority_sha,HEX64):raise ValueError('send authority ancestry')
-    if not permit.valid(journal.event,obs,t) or margin<min_budget or verify_authority(journal.event,obs,authority)!=authority.authority_sha or (permit.operation=='parse' and not journal.owned_upload(obs,permit.native_id,verify_upload)):
-        journal.record(key+'_not_sent',{'intent_sha':marker,'remaining':margin,'reason':'insufficient_budget' if margin<min_budget else 'binding_changed','native_send_invoked':False})
-        return {'status':'not_sent_insufficient_budget' if margin<min_budget else 'not_sent_binding_changed','native_send_invoked':False}
+    authorized=verify_authority(journal.event,obs,authority)==authority.authority_sha
+    owned=permit.operation!='parse' or journal.owned_upload(obs,permit.native_id,verify_upload)
+    # The earlier implementation sampled time BEFORE these callbacks. Real native
+    # verification consumed almost the entire lease. Sample after both callbacks.
+    t=now();margin=permit.expires-t
+    def not_sent(reason,remaining,marker=None):
+        journal.record(key+'_not_sent',{'intent_sha':intent['sha'],'dispatch_claim':claim,'send_intent_sha':marker,'remaining':remaining,'reason':reason,'native_send_invoked':False})
+        return {'status':'not_sent_'+reason,'native_send_invoked':False}
+    if margin<min_budget:return not_sent('insufficient_budget',margin)
+    if not permit.valid(journal.event,obs,t) or not authorized or not owned:return not_sent('binding_changed',margin)
+    marker=journal.record(key+'_send_intent',{'permit_sha':saved['sha'],'intent_sha':intent['sha'],'dispatch_claim':claim,'minimum_budget':min_budget})
+    # Exclusive durable intent fsync itself may take time. Check once again after
+    # persistence; no external callback after this time read and before send.
+    t=now();margin=permit.expires-t
+    if margin<min_budget:return not_sent('insufficient_budget',margin,marker)
+    if not permit.valid(journal.event,obs,t):return not_sent('binding_changed',margin,marker)
     return send(permit,marker)
 
 def curated_diff(dataset,active_graph,current,curated):
