@@ -406,7 +406,8 @@ class HeldCompletedRecovery(unittest.TestCase):
             send_boundary(v,j,verify_authority=verify,verify_upload=lambda *_:'2'*64,observe=lambda:unstarted,now=lambda:5,min_budget=30,send=lambda p,marker:final_subprocess_guard(p,j,marker=marker,verify_live=lambda:True,now=lambda:5,min_budget=30))
             c=StepCoordinator();calls=[]
             def fail():raise ValueError('native parse response lost')
-            self.assertEqual(c.item(fail,event=E,disarm=lambda:None,record=lambda _:None,phase=lambda:'parse')['status'],'hold_ambiguous')
+            predecessor={f'fixture-{n}.md':{'id':f'{n+100:032x}','sha256':'a'*64} for n in range(21)}|{E.path:{'id':OLD,'sha256':A}}
+            self.assertEqual(c.item(fail,event=E,predecessor_graph=predecessor,disarm=lambda:None,record=lambda _:None,phase=lambda:'parse')['status'],'hold_ambiguous')
             native={'dataset':D,'old_id':OLD,'old_sha':A,'new_id':NEW,'new_sha':B,'status':'COMPLETED','chunk_count':83,'proof_sha':'3'*64}
             proof={'native_id':NEW,'source_sha':B,'proof_sha':'3'*64,'native_observation':native}
             def reconcile(event,obs,attested):
@@ -424,8 +425,16 @@ class HeldCompletedRecovery(unittest.TestCase):
             self.assertEqual(calls,[])
             self.assertEqual(c.reconcile_completed(E,j,observe=lambda:completed,native_proof=lambda *_:proof,verify_native=lambda *_:None,reconcile_readonly=reconcile,verify_complete=verify_complete)['status'],'hold_ambiguous')
             self.assertEqual(calls,[])
-            self.assertEqual(c.reconcile_completed(E,j,observe=lambda:completed,native_proof=lambda *_:proof,verify_native=lambda *_:'3'*64,reconcile_readonly=reconcile,verify_complete=verify_complete)['status'],'verified_active_event')
+            self.assertEqual(c.reconcile_completed(E,j,observe=lambda:completed,native_proof=lambda *_:proof,verify_native=lambda *_:'3'*64,reconcile_readonly=reconcile,verify_complete=lambda *_:None)['status'],'hold_ambiguous')
             self.assertEqual(calls,['read-only citation'])
+            self.assertEqual(c.reconcile_completed(E,j,observe=lambda:self.fail('no pending observation after durable complete'),native_proof=lambda *_:self.fail('no duplicate native proof'),verify_native=lambda *_:self.fail('no duplicate pending verify'),reconcile_readonly=lambda *_:self.fail('no duplicate callback'),verify_complete=verify_complete)['status'],'verified_active_event')
+            self.assertEqual(calls,['read-only citation'])
+            # A self-consistent complete digest cannot substitute an unrelated
+            # predecessor graph or change the other 21 members.
+            for graph in (predecessor|{'fixture-1.md':{'id':predecessor['fixture-1.md']['id'],'sha256':'9'*64}}, {k:v for k,v in predecessor.items() if k!='fixture-1.md'}|{'replacement.md':predecessor['fixture-1.md']}):
+                foreign=StepCoordinator()
+                self.assertEqual(foreign.item(fail,event=E,predecessor_graph=graph,disarm=lambda:None,record=lambda _:None,phase=lambda:'parse')['status'],'hold_ambiguous')
+                self.assertEqual(foreign.reconcile_completed(E,j,observe=lambda:self.fail('no pending read'),native_proof=lambda *_:self.fail('no native proof'),verify_native=lambda *_:None,reconcile_readonly=lambda *_:self.fail('no callback'),verify_complete=lambda *_:self.fail('foreign graph must reject before verifier'))['status'],'hold_ambiguous')
             self.assertEqual(c.item(lambda:{'status':'next','native_writes':0},event=E,disarm=lambda:None,record=lambda _:None,phase=lambda:'next')['status'],'next')
 
 if __name__=='__main__':unittest.main()
