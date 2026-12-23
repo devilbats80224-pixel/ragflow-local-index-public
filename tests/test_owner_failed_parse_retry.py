@@ -216,3 +216,32 @@ class Test(unittest.TestCase):
         with self.assertRaises(ValueError):run(rows+[failed],read=lambda doc:A if doc==NEW else bodies[doc])
         with self.assertRaises(ValueError):run(rows+[failed],verify=lambda *_:'0'*64)
         with self.assertRaises(ValueError):run(rows+[failed],E)
+
+    def test_terminal_quarantine_exact_queue_projection_all_phases(self):
+        from ragbridge.owner_failed_parse_retry import record_terminal_retry_failure,terminal_queue_projection
+        from ragbridge.owner_queue_claim import verify_queue_claim
+        from ragbridge.owner_cold_queue import validate_active
+        p=self.issue();m=self.prepare(p);self.assertTrue(self.guard(p,m))
+        graph={E.path:{'id':OLD,'sha256':A}}|{f'f{i}.md':{'id':f'{i+20:032x}','sha256':f'{i+20:064x}'} for i in range(21)}
+        f={'dataset':D,'document':NEW,'source_sha':B,'task':TASK,'previous_log':LOG,'previous_run':1,'previous_event':98,'previous_event_sha':ERROR,'current_log':NEWLOG,'current_run':2,'current_event':99,'current_event_sha':'9'*64,'status':'FAILED','chunks':0,'index_rows':0,'queue_empty':True,'terminal':True,'principal_sha':'a'*64,'proof_sha':'b'*64}
+        receipt=record_terminal_retry_failure(self.j,f,graph,verify_native=lambda *_:f['proof_sha'],verify_graph=lambda *_:True)
+        archive={v['id']:v['sha256'] for v in graph.values()};rows=[{'id':doc,'ingestion_status':'COMPLETED','chunk_count':2,'name':'archived'} for doc in archive]
+        failed={'id':NEW,'ingestion_status':'FAILED','chunk_count':0,'name':E.native_name};event=Event(D,'f0.md',graph['f0.md']['id'],graph['f0.md']['sha256'],'c'*64);doc='4'*32;task='5'*32
+        empty={'messages':0,'consumers':1,'tasks':[],'read_only':True}
+        pending={'messages':1,'consumers':1,'tasks':[{'document':doc,'dataset':D,'task':task}],'read_only':True}
+        named={'streams':1,'consumers':1,'messages':1,'read_only':True,'details':[{'name':'RAGFLOW_TASKS','config':{'name':'RAGFLOW_TASKS','subjects':['tasks.>'],'retention':'workqueue','storage':'file'},'messages':1,'consumer_count':1,'consumers':[{'name':'RAGFLOW_CONSUMER','filter_subject':'tasks.>','ack_policy':'explicit','pending':0,'ack_pending':1}]}]}
+        def project(full,queue=empty,ev=event):return terminal_queue_projection(dataset=D,graph=graph,archive=archive,journal=self.j,receipt=receipt,event=ev,rows=full,joined=queue)
+        self.assertFalse(verify_queue_claim(empty,phase='before_upload',dataset=D,document=None,native_rows=rows+[failed]))
+        self.assertTrue(verify_queue_claim(empty,phase='before_upload',dataset=D,document=None,native_rows=project(rows+[failed])))
+        extra={'id':doc,'ingestion_status':'UNSTART','chunk_count':0,'name':event.native_name}
+        for phase in ('after_upload','before_parse'):
+            self.assertTrue(verify_queue_claim(empty,phase=phase,dataset=D,document=doc,native_rows=project(rows+[failed,extra])))
+        running=extra|{'ingestion_status':'RUNNING'}
+        self.assertTrue(validate_active(named,pending,dataset=D,document=doc,native_rows=project(rows+[failed,running],pending)))
+        complete=extra|{'ingestion_status':'COMPLETED','chunk_count':3}
+        self.assertTrue(verify_queue_claim(empty,phase='after_parse',dataset=D,document=doc,native_rows=project(rows+[failed,complete])))
+        for changed in (rows,rows+[failed|{'ingestion_status':'COMPLETED'}],rows+[failed|{'chunk_count':1}],rows+[failed|{'name':'foreign'}],rows+[failed,failed],rows+[failed,extra|{'name':'foreign'}],rows+[failed,{'id':'6'*32,'name':'unknown','ingestion_status':'FAILED','chunk_count':0}],(rows[1:]+[rows[0]|{'ingestion_status':'FAILED','chunk_count':0}])+[failed]):
+            with self.assertRaises(ValueError):project(changed)
+        for foreign in (pending|{'tasks':[{'document':NEW,'dataset':D,'task':TASK}]},pending|{'tasks':[{'document':doc,'dataset':D,'task':TASK}]},pending|{'tasks':[{'document':doc,'dataset':'0'*32,'task':task}]}):
+            with self.assertRaises(ValueError):project(rows+[failed,running],foreign)
+        with self.assertRaises(ValueError):project(rows+[failed],ev=E)

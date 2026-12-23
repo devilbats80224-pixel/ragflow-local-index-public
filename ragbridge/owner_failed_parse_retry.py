@@ -246,11 +246,36 @@ def partition_terminal_physical(*,dataset,graph,archive,journals,rows,source_sha
     else:
         _need(type(pending_event) is Event and pending_event.dataset==dataset and pending_event.path not in paths and pending_event.path in graph and graph[pending_event.path]=={'id':pending_event.old_id,'sha256':pending_event.old_sha} and len(extra)<=1)
         if extra:
-            _need(type(pending_journal) is EventJournal and pending_journal.event==pending_event and pending_journal.read('event_identity')['value']==asdict(pending_event) and pending_journal.maybe('upload_not_sent') is None)
-            dispatch=pending_journal.read('upload_native_dispatch');sent=pending_journal.read('upload_send_intent');intent=pending_journal.read('upload_intent');issued=pending_journal.read('upload_issued');permit=pending_journal.read('upload_permit');claim=pending_journal.read('upload_dispatch_claim')
-            ip=permit['value']['permit'];_need(ip==issued['value']['permit'] and ip['event_key']==pending_event.key and ip['operation']=='upload' and ip['native_id'] is None and permit['value']['issued_sha']==issued['sha']==intent['value']['issued_sha'] and intent['value']['permit_sha']==permit['sha']==sent['value']['permit_sha']==dispatch['value']['permit_sha']==claim['value']['permit_sha'] and intent['sha']==sent['value']['intent_sha']==dispatch['value']['intent_sha']==claim['value']['intent_sha'] and dispatch['value']['send_intent_sha']==sent['sha'] and sent['value']['dispatch_claim']==claim['sha'] and dispatch['value']['minimum_budget']==sent['value']['minimum_budget'])
+            _need(type(pending_journal) is EventJournal and pending_journal.event==pending_event)
+            pending_journal.native_upload_attempt()
             known=pending_journal.maybe('upload_observation')
             for doc in extra:
                 row=listing[doc];_need(row.get('name')==pending_event.native_name and source_sha(doc)==pending_event.new_sha and row['ingestion_status'] in ('UNSTART','RUNNING','COMPLETED','FAILED') and (known is None or (known['value']['native_id'],known['value']['source_sha'])==(doc,pending_event.new_sha)))
         elif pending_journal is not None:_need(type(pending_journal) is EventJournal and pending_journal.event==pending_event)
     return {'quarantined':held,'extra':tuple(sorted(extra))}
+
+def terminal_queue_projection(*,dataset,graph,archive,journal,receipt,event,rows,joined):
+    """Project only one exact independently verified inactive terminal row.
+
+    Caller verifies retained native source/log/index independently at each
+    queue-empty admission and cold reconstruction. On every queue poll, this
+    function rechecks durable receipt, actual full row identity/status and
+    joined current task provenance before unmodified stock queue predicates.
+    Never filters a generic FAILED row or rewrites native metadata.
+    """
+    _need(type(journal) is EventJournal and receipt==terminal_retry_quarantine_receipt(journal) and _hex(dataset,32) and journal.event.dataset==dataset and type(event) is Event and event.dataset==dataset and event.path!=journal.event.path)
+    f=receipt['value']['failure'];held=f['document']
+    _need(type(graph) is dict and len(graph)==22 and type(archive) is dict and 22<=len(archive)<=400 and all(_hex(k,32) and _hex(v,64) for k,v in archive.items()) and all(type(k) is str and type(v) is dict and set(v)=={'id','sha256'} and archive.get(v['id'])==v['sha256'] for k,v in graph.items()) and len({v['id'] for v in graph.values()})==22)
+    _need(graph.get(journal.event.path)=={'id':journal.event.old_id,'sha256':journal.event.old_sha} and graph.get(event.path)=={'id':event.old_id,'sha256':event.old_sha} and held not in archive)
+    _need(type(rows) in (list,tuple) and len(rows)<=400 and all(type(r) is dict and _hex(r.get('id'),32) and type(r.get('chunk_count')) is int and r['chunk_count']>=0 for r in rows))
+    by={r['id']:r for r in rows};_need(len(by)==len(rows) and set(archive)|{held}<=set(by))
+    inactive=by[held];_need(inactive.get('name')==journal.event.native_name and inactive['ingestion_status']=='FAILED' and inactive['chunk_count']==0 and all(by[k]['ingestion_status']=='COMPLETED' and by[k]['chunk_count']>0 for k in archive))
+    extra=set(by)-set(archive)-{held};_need(len(extra)<=1)
+    for doc in extra:
+        row=by[doc];_need(row.get('name')==event.native_name and row['ingestion_status'] in ('UNSTART','SCHEDULED','RUNNING','COMPLETED','FAILED'))
+    _need(type(joined) is dict and set(joined)=={'messages','consumers','tasks','read_only'} and joined['read_only'] is True and type(joined['consumers']) is int and joined['consumers']==1 and type(joined['tasks']) is list and type(joined['messages']) is int and joined['messages']==len(joined['tasks'])<=32)
+    seen=set()
+    for task in joined['tasks']:
+        _need(type(task) is dict and set(task)=={'document','dataset','task'} and task['dataset']==dataset and task['document'] in extra and _hex(task['task'],32) and task['task']!=f['task'] and task['task'] not in seen)
+        seen.add(task['task'])
+    return [row.copy() for row in rows if row['id']!=held]

@@ -103,6 +103,46 @@ class SocketLifecycle(unittest.TestCase):
             self.assertFalse(server.is_alive());self.assertFalse(path.exists())
 
 class RecoveryPermit(unittest.TestCase):
+    def test_cross_boot_exact_not_sent_continuation_unique_and_recoverable(self):
+        import tempfile
+        from pathlib import Path
+        from dataclasses import replace
+        from ragbridge.owner_event_lifecycle import EventJournal,CrossBootNotSent
+        o=Observation(D,I,B,A,True,());newid='7'*64;current=replace(o,identity=newid)
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            j=EventJournal(Path(tmp).resolve(),E)
+            p=j.issue(observe=lambda:o,authorize=auth,now=lambda:10,max_seconds=90);j.consume(p,o,11,verify_authority=verify)
+            send_boundary(p,j,verify_authority=verify,observe=lambda:o,now=lambda:12,min_budget=60,send=lambda p,m:final_subprocess_guard(p,j,marker=m,verify_live=lambda:False,now=lambda:22,min_budget=60))
+            ns=j.read('upload_not_sent');intent=j.read('upload_intent');sent=j.read('upload_send_intent')
+            proof=CrossBootNotSent(E.key,D,I,newid,A,B,'8'*64,'9'*64,'a'*64,'b'*64,intent['sha'],sent['sha'],ns['sha'],'c'*64,True,True)
+            for bad in (replace(proof,previous_identity=newid),replace(proof,current_identity=I),replace(proof,prior_not_sent_sha='0'*64),replace(proof,source_sha=A),replace(proof,queue_empty=False),replace(proof,absent=False)):
+                with self.assertRaises(ValueError):j.attest_cross_boot_not_sent(bad,observe=lambda:current,independent=lambda e,z:z.digest)
+            with self.assertRaises(ValueError):j.attest_cross_boot_not_sent(proof,observe=lambda:replace(current,rows=(('4'*32,B,'UNSTART'),)),independent=lambda e,z:z.digest)
+            with self.assertRaises(ValueError):j.attest_cross_boot_not_sent(proof,observe=lambda:current,independent=lambda *_:'0'*64)
+            # Receipt persisted, then an interrupted no_effect write resumes
+            # from exact same current owner proof without reminting.
+            real=j.record
+            def interrupted(phase,value):
+                if phase=='no_effect':raise OSError('synthetic interruption')
+                return real(phase,value)
+            j.record=interrupted
+            with self.assertRaises(OSError):j.attest_cross_boot_not_sent(proof,observe=lambda:current,independent=lambda e,z:z.digest)
+            prior=j.read('cross_boot_not_sent');j.record=real
+            no=j.attest_cross_boot_not_sent(proof,observe=lambda:current,independent=lambda e,z:z.digest)
+            self.assertEqual(j.read('cross_boot_not_sent'),prior);self.assertEqual(no.identity,newid)
+            recovery=j.issue(observe=lambda:current,authorize=auth,now=lambda:50,max_seconds=90,no_effect=lambda *_:no)
+            j.consume(recovery,current,51,verify_authority=verify)
+            self.assertIsNone(j.maybe('upload_native_dispatch'));self.assertEqual(j.read('upload_not_sent'),ns)
+            with self.assertRaises(FileExistsError):j.issue(observe=lambda:current,authorize=auth,now=lambda:52,max_seconds=90,no_effect=lambda *_:no)
+            with self.assertRaises(ValueError):j.attest_cross_boot_not_sent(proof,observe=lambda:current,independent=lambda e,z:z.digest)
+            self.assertNotEqual(j.read('recovery_upload_intent')['sha'],j.read('upload_intent')['sha'])
+            with self.assertRaises((ValueError,FileNotFoundError)):j.native_upload_attempt()
+            send_boundary(recovery,j,verify_authority=verify,observe=lambda:current,now=lambda:53,min_budget=60,send=lambda p,m:final_subprocess_guard(p,j,marker=m,verify_live=lambda:True,now=lambda:54,min_budget=60))
+            effective=j.native_upload_attempt();self.assertEqual(effective['key'],'recovery_upload');self.assertEqual(effective['identity'],newid);self.assertEqual(effective['native_dispatch_sha'],j.read('recovery_upload_native_dispatch')['sha'])
+            actual=replace(current,rows=(('4'*32,B,'UNSTART'),));j.attest_upload(actual,native_proof_sha='d'*64,independent=lambda *_:'d'*64)
+            self.assertTrue(j.owned_upload(actual,'4'*32,lambda *_:'d'*64));self.assertIsNone(j.maybe('upload_native_dispatch'));self.assertEqual(j.read('upload_not_sent'),ns)
+
+
     def test_no_duplicate_permit_and_exact_no_effect_chain(self):
         import tempfile
         from pathlib import Path

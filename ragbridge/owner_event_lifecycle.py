@@ -64,6 +64,29 @@ class NoEffect:
     queue_empty:bool
     authorized_continuation:bool
 
+@dataclass(frozen=True)
+class CrossBootNotSent:
+    """Independently observed never-sent old attempt and new same-principal owner."""
+    event_key:str
+    dataset:str
+    previous_identity:str
+    current_identity:str
+    old_sha:str
+    source_sha:str
+    principal_sha:str
+    previous_owner_proof_sha:str
+    current_owner_proof_sha:str
+    scope_sha:str
+    prior_intent_sha:str
+    prior_send_sha:str
+    prior_not_sent_sha:str
+    native_absence_sha:str
+    queue_empty:bool
+    absent:bool
+    @property
+    def digest(self):
+        return hashlib.sha256(json.dumps(asdict(self),sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
+
 def _valid(event,obs):
     return (type(event) is Event and type(obs) is Observation and
             event.dataset==obs.dataset and _hex(obs.identity,HEX64) and
@@ -149,7 +172,7 @@ class EventJournal:
             raise ValueError('journal directory')
         self.root=root;self.event=event;self.identity=(info.st_dev,info.st_ino)
     def _name(self,phase):
-        if phase not in ('upload_intent','parse_intent','native_observation','citation','no_effect','complete','hold','upload_permit','parse_permit','recovery_upload_permit','upload_send_intent','parse_send_intent','recovery_upload_send_intent','upload_not_sent','parse_not_sent','recovery_upload_not_sent','upload_issued','parse_issued','recovery_upload_issued','recovery_upload_intent','upload_observation','upload_dispatch_claim','parse_dispatch_claim','recovery_upload_dispatch_claim','upload_native_dispatch','parse_native_dispatch','recovery_upload_native_dispatch','event_identity','reuse_authority','parse_retry_issued','parse_retry_permit','parse_retry_intent','parse_retry_dispatch_claim','parse_retry_send_intent','parse_retry_transport_claim','parse_retry_native_dispatch','parse_retry_not_sent','parse_retry_completed','parse_retry_quarantined'):
+        if phase not in ('upload_intent','parse_intent','native_observation','citation','no_effect','complete','hold','upload_permit','parse_permit','recovery_upload_permit','upload_send_intent','parse_send_intent','recovery_upload_send_intent','upload_not_sent','parse_not_sent','recovery_upload_not_sent','upload_issued','parse_issued','recovery_upload_issued','recovery_upload_intent','upload_observation','upload_dispatch_claim','parse_dispatch_claim','recovery_upload_dispatch_claim','upload_native_dispatch','parse_native_dispatch','recovery_upload_native_dispatch','event_identity','reuse_authority','parse_retry_issued','parse_retry_permit','parse_retry_intent','parse_retry_dispatch_claim','parse_retry_send_intent','parse_retry_transport_claim','parse_retry_native_dispatch','parse_retry_not_sent','parse_retry_completed','parse_retry_quarantined','cross_boot_not_sent'):
             raise ValueError('journal phase')
         return self.event.key+'-'+phase+'.json'
     def _directory(self):
@@ -248,6 +271,7 @@ class EventJournal:
         if permit.recovered is not None:
             proof=self.maybe('no_effect')
             if not proof or proof['value']!=asdict(permit.recovered):raise ValueError('durable no-effect required')
+            self._verify_recovered_owner(permit.recovered)
         self.record(key+'_issued',{'permit':asdict(permit),'authorization':asdict(captured['receipt'])})
         return permit
     def consume(self,permit,observation,now,*,verify_authority=None,verify_upload=None):
@@ -266,9 +290,25 @@ class EventJournal:
         if permit.recovered is not None:
             prior=self.maybe('no_effect')
             if not prior or prior['value']!=asdict(permit.recovered):raise ValueError('recovery receipt mismatch')
+            self._verify_recovered_owner(permit.recovered)
         permit_sha=self.record(key+'_permit',{'permit':asdict(permit),'issued_sha':issued['sha']})
         self.record(key+'_intent',{'permit_sha':permit_sha,'issued_sha':issued['sha']})
         return permit_sha
+
+    def native_upload_attempt(self):
+        """Structural effective upload dispatch, including independently
+        proven never-sent recovery, never the consumed original attempt."""
+        e=self.event;key='recovery_upload' if self.maybe('recovery_upload_native_dispatch') is not None else 'upload'
+        issued=self.read(key+'_issued');permit=self.read(key+'_permit');intent=self.read(key+'_intent');sent=self.read(key+'_send_intent');claim=self.read(key+'_dispatch_claim');dispatch=self.read(key+'_native_dispatch')
+        p=permit['value']['permit'];a=issued['value']['authorization']
+        if self.read('event_identity')['value']!=asdict(e) or self.maybe(key+'_not_sent') is not None or issued['value']['permit']!=p or p['event_key']!=e.key or p['operation']!='upload' or p['native_id'] is not None or (a['event_key'],a['identity'],a['operation'],a['native_id'])!=(e.key,p['identity'],'upload',None) or not _hex(a['authority_sha'],HEX64):raise ValueError('effective upload identity')
+        if permit['value']['issued_sha']!=issued['sha'] or intent['value']!={'permit_sha':permit['sha'],'issued_sha':issued['sha']} or claim['value']!={'permit_sha':permit['sha'],'intent_sha':intent['sha']} or sent['value']!={'permit_sha':permit['sha'],'intent_sha':intent['sha'],'dispatch_claim':claim['sha'],'minimum_budget':sent['value']['minimum_budget']} or dispatch['value']!={'intent_sha':intent['sha'],'send_intent_sha':sent['sha'],'permit_sha':permit['sha'],'minimum_budget':sent['value']['minimum_budget']}:raise ValueError('effective upload ancestry')
+        if key=='recovery_upload':
+            proof=NoEffect(**p['recovered'])
+            if self.read('no_effect')['value']!=asdict(proof):raise ValueError('effective recovery proof')
+            self._verify_recovered_owner(proof)
+        elif p['recovered'] is not None:raise ValueError('wrong upload attempt type')
+        return {'key':key,'intent_sha':intent['sha'],'send_sha':sent['sha'],'native_dispatch_sha':dispatch['sha'],'identity':p['identity']}
     def owned_upload(self,obs,doc,verify):
         evidence=self.maybe('upload_observation')
         if not evidence or not callable(verify) or not _valid(self.event,obs) or len(obs.rows)!=1:return False
@@ -288,8 +328,43 @@ class EventJournal:
         evidence={'intent_sha':intent['sha'],'send_sha':sent['sha'],'native_id':doc,'source_sha':sha,'status':status,'identity':observation.identity,'native_proof_sha':native_proof_sha,'native_dispatch_sha':actual['sha']}
         if independent(self.event,observation,evidence.copy())!=native_proof_sha:raise ValueError('independent native upload proof')
         return self.record('upload_observation',evidence)
+
+    def _cross_boot_value(self,proof):
+        e=self.event
+        if type(proof) is not CrossBootNotSent or (proof.event_key,proof.dataset,proof.old_sha,proof.source_sha)!=(e.key,e.dataset,e.old_sha,e.new_sha) or not all(_hex(x,HEX64) for x in (proof.previous_identity,proof.current_identity,proof.principal_sha,proof.previous_owner_proof_sha,proof.current_owner_proof_sha,proof.scope_sha,proof.prior_intent_sha,proof.prior_send_sha,proof.prior_not_sent_sha,proof.native_absence_sha)) or proof.previous_identity==proof.current_identity or proof.previous_owner_proof_sha==proof.current_owner_proof_sha or proof.queue_empty is not True or proof.absent is not True:raise ValueError('cross boot no-send proof')
+        identity=self.read('event_identity');issued=self.read('upload_issued');permit=self.read('upload_permit');intent=self.read('upload_intent');sent=self.read('upload_send_intent');claim=self.read('upload_dispatch_claim');ns=self.read('upload_not_sent');p=permit['value']['permit'];a=issued['value']['authorization']
+        if identity['value']!=asdict(e) or issued['value']['permit']!=p or (p['event_key'],p['identity'],p['operation'],p['native_id'],p['recovered'])!=(e.key,proof.previous_identity,'upload',None,None) or (a['event_key'],a['identity'],a['operation'],a['native_id'])!=(e.key,proof.previous_identity,'upload',None) or not _hex(a['authority_sha'],HEX64):raise ValueError('cross boot old authority')
+        if permit['value']['issued_sha']!=issued['sha'] or intent['value']!={'permit_sha':permit['sha'],'issued_sha':issued['sha']} or claim['value']!={'permit_sha':permit['sha'],'intent_sha':intent['sha']} or sent['value']!={'permit_sha':permit['sha'],'intent_sha':intent['sha'],'dispatch_claim':claim['sha'],'minimum_budget':sent['value']['minimum_budget']}:raise ValueError('cross boot old send lineage')
+        z=ns['value']
+        if set(z)!={'intent_sha','dispatch_claim','send_intent_sha','native_dispatch_sha','remaining','reason','native_send_invoked'} or (z['intent_sha'],z['dispatch_claim'],z['send_intent_sha'])!=(intent['sha'],claim['sha'],sent['sha']) or z['native_dispatch_sha'] is not None or z['native_send_invoked'] is not False or z['reason']!='binding_changed' or type(z['remaining']) is not int or type(sent['value']['minimum_budget']) is not int or z['remaining']<sent['value']['minimum_budget'] or (proof.prior_intent_sha,proof.prior_send_sha,proof.prior_not_sent_sha)!=(intent['sha'],sent['sha'],ns['sha']) or self.maybe('upload_native_dispatch') is not None:raise ValueError('cross boot old native no-send binding')
+        return {'proof':asdict(proof),'proof_sha':proof.digest,'old_issued_sha':issued['sha'],'old_permit_sha':permit['sha'],'old_claim_sha':claim['sha']}
+    def _verify_recovered_owner(self,proof):
+        old=self.read('upload_permit')['value']['permit']['identity']
+        if proof.identity==old:
+            if self.maybe('cross_boot_not_sent') is not None:raise ValueError('old owner recovery forbidden')
+            return
+        receipt=self.read('cross_boot_not_sent');x=CrossBootNotSent(**receipt['value']['proof'])
+        if receipt['value']!=self._cross_boot_value(x) or (proof.event_key,proof.identity,proof.prior_intent_sha,proof.native_proof_sha)!=(x.event_key,x.current_identity,x.prior_intent_sha,receipt['sha']) or proof.queue_empty is not True or proof.authorized_continuation is not True:raise ValueError('cross boot durable continuation mismatch')
+    def attest_cross_boot_not_sent(self,proof,*,observe,independent):
+        """One immutable exact never-sent continuation; no native upload here.
+        Independent callback must independently bind old/new registered
+        owner identities, same principal/standing scope, and actual
+        current native absence/queue/source to this precise proof digest.
+        """
+        if self.prior()!='upload_intent' or any(self.maybe(k) is not None for k in ('upload_observation','native_observation','parse_intent','citation','complete','recovery_upload_issued','recovery_upload_intent','recovery_upload_native_dispatch')):raise ValueError('cross boot continuation already advanced')
+        value=self._cross_boot_value(proof);obs=observe()
+        if not _valid(self.event,obs) or obs.identity!=proof.current_identity or obs.rows or not obs.queue_empty or independent(self.event,proof)!=proof.digest or observe()!=obs:raise ValueError('independent cross boot no-effect proof required')
+        prior=self.maybe('cross_boot_not_sent')
+        if prior is None:self.record('cross_boot_not_sent',value)
+        elif prior['value']!=value:raise ValueError('cross boot prior proof changed')
+        got=self.read('cross_boot_not_sent');no=NoEffect(self.event.key,proof.current_identity,proof.prior_intent_sha,got['sha'],True,True)
+        self._verify_recovered_owner(no)
+        old=self.maybe('no_effect')
+        if old is None:self.record('no_effect',asdict(no))
+        elif old['value']!=asdict(no):raise ValueError('no-effect proof conflict')
+        return no
     def attest_no_effect(self,proof,*,independent):
-        if type(proof) is not NoEffect or proof.event_key!=self.event.key or proof.queue_empty is not True or proof.authorized_continuation is not True or not all(_hex(x,HEX64) for x in (proof.identity,proof.native_proof_sha,proof.prior_intent_sha)):
+        if self.maybe('cross_boot_not_sent') is not None or type(proof) is not NoEffect or proof.event_key!=self.event.key or proof.queue_empty is not True or proof.authorized_continuation is not True or not all(_hex(x,HEX64) for x in (proof.identity,proof.native_proof_sha,proof.prior_intent_sha)):
             raise ValueError('no-effect proof shape')
         intent=self.read('upload_intent');sent=self.read('upload_send_intent');native=self.read('native_observation');permit=self.read('upload_permit')
         if sent['value']['intent_sha']!=intent['sha'] or intent['value']['permit_sha']!=permit['sha'] or permit['value']['permit']['identity']!=proof.identity:raise ValueError('no-effect attempt ancestry')
