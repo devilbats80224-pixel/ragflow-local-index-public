@@ -4,12 +4,19 @@ from contextlib import contextmanager
 from pathlib import Path
 
 def canonical(obj):
-    return json.dumps(obj,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
+    return json.dumps(obj,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode()
+
+def unique_pairs(pairs):
+    out={}
+    for k,v in pairs:
+        if k in out:raise ValueError("duplicate owner manifest field")
+        out[k]=v
+    return out
 
 def maintain(raw, *, authenticate, live, directory, gate, handle, observe):
     """Trusted owner-controller callbacks only. No default authorization."""
     try:
-        m=json.loads(raw)
+        m=json.loads(raw,object_pairs_hook=unique_pairs)
         if canonical(m)!=raw or set(m)!={'dataset','runtime','relay','sources','expiry','nonce','reader','before','final','graph'}:
             return 'hold_manifest'
         if (not re.fullmatch('[a-f0-9]{32}',m['dataset']) or
