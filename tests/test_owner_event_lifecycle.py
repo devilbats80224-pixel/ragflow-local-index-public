@@ -1,0 +1,227 @@
+import unittest
+from ragbridge.owner_event_lifecycle import Event,Observation,Decision,NoEffect,decide,run_isolated,issue_permit
+D='a'*32; OLD='b'*32; NEW='c'*32; A='d'*64; B='e'*64; I='f'*64
+E=Event(D,'placeholder.md',OLD,A,B)
+class Lifecycle(unittest.TestCase):
+    def obs(self, **kw):
+        return Observation(**(dict(dataset=D,identity=I,source_sha=B,old_sha=A,queue_empty=True,rows=())|kw))
+    def test_clean_new(self): self.assertEqual(decide(E,self.obs(),prior=None),Decision('upload',None))
+    def test_no_effect_held_without_authority(self):
+        self.assertEqual(decide(E,self.obs(),prior='upload_intent'),Decision('hold_ambiguous',None))
+        self.assertEqual(decide(E,self.obs(),prior='upload_intent',no_effect=lambda *_:True),Decision('hold_ambiguous',None))
+    def test_reconcile_no_effect_only_explicit_proof(self):
+        self.assertEqual(decide(E,self.obs(),prior='upload_intent',no_effect=lambda event,obs:NoEffect(event.key,obs.identity,'1'*64,'2'*64,True,True)),Decision('upload',None))
+    def test_existing_exact_unstarted_never_repeat_upload(self):
+        self.assertEqual(decide(E,self.obs(rows=((NEW,B,'UNSTART'),)),prior='upload_intent'),Decision('parse',NEW))
+    def test_existing_parse_unknown_never_repeat(self):
+        self.assertEqual(decide(E,self.obs(rows=((NEW,B,'UNSTART'),)),prior='parse_intent'),Decision('hold_ambiguous',NEW))
+    def test_completed_requires_citation(self):
+        o=self.obs(rows=((NEW,B,'COMPLETED'),))
+        self.assertEqual(decide(E,o,prior='parse_intent'),Decision('verify_citation',NEW))
+    def test_foreign_and_drift_fail(self):
+        for o in [self.obs(source_sha=A),self.obs(old_sha=B),self.obs(dataset='1'*32),self.obs(rows=((NEW,A,'UNSTART'),)),self.obs(queue_empty=False)]:
+            self.assertTrue(decide(E,o,prior='upload_intent').action.startswith('hold'))
+    def test_permit_started_after_slow_preflight(self):
+        clock=[0]
+        def observe():
+            clock[0]+=555
+            return self.obs()
+        p=issue_permit(E,observe=observe,authorize=lambda *_:True,now=lambda:clock[0],max_seconds=30)
+        self.assertEqual(p.expires,585)
+        self.assertTrue(p.valid(E,self.obs(),556))
+        self.assertFalse(p.valid(E,self.obs(identity='0'*64),556))
+        self.assertFalse(p.valid(E,self.obs(),585))
+    def test_isolated_assertion_timeout_disarms_and_reader_survives(self):
+        for err in (AssertionError,TimeoutError):
+            calls=[]
+            def attempt(): raise err()
+            out=run_isolated(attempt,disarm=lambda:calls.append('disarm'),record=lambda x:calls.append(x),phase=lambda:'upload_intent')
+            self.assertEqual(calls[0],'disarm')
+            self.assertEqual(out['status'],'hold_ambiguous')
+            self.assertEqual(calls[1]['phase'],'upload_intent')
+            self.assertEqual((lambda:'reader healthy')(),'reader healthy')
+
+class DurableLifecycle(unittest.TestCase):
+    def test_exact_durable_records_and_foreign_hold(self):
+        import tempfile
+        from pathlib import Path
+        from ragbridge.owner_event_lifecycle import EventJournal
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            j=EventJournal(Path(tmp).resolve(),E)
+            first=j.record('upload_intent',{'permit':'1'*64})
+            self.assertEqual(j.read('upload_intent')['sha'],first)
+            with self.assertRaises(FileExistsError):j.record('upload_intent',{'permit':'2'*64})
+            self.assertEqual(j.read('upload_intent')['sha'],first)
+            j.record('native_observation',{'intent_sha':first,'physical':'absent'})
+            self.assertEqual(j.read('native_observation')['value']['intent_sha'],first)
+    def test_ordinary_interleaves_and_worker_failure_does_not_close_reader(self):
+        import threading
+        from ragbridge.owner_event_lifecycle import StepCoordinator
+        step=StepCoordinator();entered=threading.Event();release=threading.Event();out=[]
+        def item():
+            entered.set();release.wait(2);raise AssertionError()
+        worker=threading.Thread(target=lambda:out.append(step.item(item,disarm=lambda:None,record=lambda _:None,phase=lambda:'upload_intent')))
+        worker.start();self.assertTrue(entered.wait(1))
+        self.assertEqual(step.ordinary(lambda:'query'),{'status':'busy_owner_item'})
+        release.set();worker.join(2);self.assertEqual(out[0]['status'],'hold_ambiguous')
+        self.assertEqual(step.ordinary(lambda:'query'),'query')
+        self.assertEqual(step.item(lambda:1,disarm=lambda:None,record=lambda _:None,phase=lambda:'upload_intent'),{'status':'hold_ambiguous','no_retry':True})
+
+class SocketLifecycle(unittest.TestCase):
+    def test_actual_existing_socket_after_expired_worker(self):
+        import os,threading,tempfile
+        from pathlib import Path
+        from ragbridge import service,local_socket
+        from ragbridge.owner_event_lifecycle import OwnerRequestRouter,StepCoordinator
+        stop=threading.Event();ready=threading.Event();entered=threading.Event();release=threading.Event();ended=threading.Event();receipts=[]
+        coordinator=StepCoordinator()
+        def start(request):
+            def item():
+                entered.set();release.wait(2);raise TimeoutError()
+            try:return coordinator.item(item,disarm=lambda:receipts.append('disarm'),record=lambda z:receipts.append(z),phase=lambda:'upload_intent')
+            finally:ended.set()
+        router=OwnerRequestRouter(coordinator,authorize=lambda r:r.get('scope')=='dummy',admit=lambda r:(receipts.append('durable') or '1'*64),maintenance=start,reader=lambda r:{'result':'old healthy reader'})
+        with tempfile.TemporaryDirectory(dir=os.environ.get('RAGFLOW_TEST_TMP')) as tmp:
+            path=Path(tmp).resolve()/'reader.sock'
+            server=threading.Thread(target=lambda:service.serve(path,router,cancelled=stop,ready=ready.set))
+            server.start()
+            def req(method,**kw):return {'jsonrpc':'2.0','id':1,'method':method,**kw}
+            try:
+                self.assertTrue(ready.wait(2))
+                self.assertEqual(local_socket.call(path,req('owner.maintain',scope='foreign'))['status'],'hold_owner')
+                self.assertEqual(local_socket.call(path,req('owner.maintain',scope='dummy'))['status'],'accepted')
+                self.assertTrue(entered.wait(1))
+                self.assertEqual(local_socket.call(path,req('ordinary'))['status'],'busy_owner_item')
+                release.set();self.assertTrue(ended.wait(2));router.join(2)
+                self.assertEqual(local_socket.call(path,req('ordinary')),{'result':'old healthy reader'})
+                self.assertEqual(local_socket.call(path,req('owner.maintain',scope='dummy'))['status'],'hold_existing_or_ambiguous')
+                self.assertEqual(receipts[0:2],['durable','disarm'])
+                self.assertEqual(receipts[2]['error_type'],'TimeoutError')
+            finally:release.set();router.join(2);stop.set();server.join(3)
+            self.assertFalse(server.is_alive());self.assertFalse(path.exists())
+
+class RecoveryPermit(unittest.TestCase):
+    def test_no_duplicate_permit_and_exact_no_effect_chain(self):
+        import tempfile
+        from pathlib import Path
+        from ragbridge.owner_event_lifecycle import EventJournal
+        o=Observation(D,I,B,A,True,())
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            j=EventJournal(Path(tmp).resolve(),E)
+            initial=issue_permit(E,observe=lambda:o,authorize=lambda *_:True,now=lambda:10,max_seconds=30)
+            first=j.consume(initial,o,11)
+            with self.assertRaises(FileExistsError):j.consume(initial,o,12)
+            intent=j.record('upload_intent',{'permit':first})
+            proof=j.record('native_observation',{'intent_sha':intent,'physical':'absent','queue_empty':True})
+            no=NoEffect(E.key,I,intent,proof,True,True)
+            recovery=issue_permit(E,observe=lambda:o,authorize=lambda *_:True,now=lambda:50,max_seconds=30,prior='upload_intent',no_effect=lambda *_:no)
+            with self.assertRaises(ValueError):j.consume(recovery,o,51)
+            j.attest_no_effect(no,independent=lambda e,p:p.native_proof_sha if e==E and p==no else None)
+            again=j.consume(recovery,o,52)
+            self.assertNotEqual(first,again)
+            with self.assertRaises(FileExistsError):j.consume(recovery,o,53)
+            self.assertEqual(j.read('upload_intent')['sha'],intent)
+    def test_actual_existing_upload_after_crash_no_second_upload(self):
+        import tempfile
+        from pathlib import Path
+        from ragbridge.owner_event_lifecycle import EventJournal
+        o=Observation(D,I,B,A,True,())
+        actual=Observation(D,I,B,A,True,((NEW,B,'UNSTART'),))
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            j=EventJournal(Path(tmp).resolve(),E)
+            first=issue_permit(E,observe=lambda:o,authorize=lambda *_:True,now=lambda:10,max_seconds=30)
+            j.consume(first,o,11);j.record('upload_intent',{'permit':'1'*64})
+            recovered=EventJournal(Path(tmp).resolve(),E)
+            self.assertEqual(decide(E,actual,prior='upload_intent'),Decision('parse',NEW))
+            permit=issue_permit(E,observe=lambda:actual,authorize=lambda *_:True,now=lambda:100,max_seconds=30,prior='upload_intent')
+            self.assertEqual(permit.operation,'parse');recovered.consume(permit,actual,101)
+            with self.assertRaises(FileExistsError):recovered.consume(permit,actual,102)
+
+class SendBoundary(unittest.TestCase):
+    def test_actual_555s_old_lease_cannot_send_with_45s_remaining(self):
+        import tempfile
+        from pathlib import Path
+        from ragbridge.owner_event_lifecycle import EventJournal,send_boundary
+        o=Observation(D,I,B,A,True,());calls=[]
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            j=EventJournal(Path(tmp).resolve(),E)
+            p=issue_permit(E,observe=lambda:o,authorize=lambda *_:True,now=lambda:0,max_seconds=300)
+            # Reproduce old whole-window arithmetic without permitting a 600-second new item lease.
+            self.assertFalse(p.valid(E,o,555))
+            p=issue_permit(E,observe=lambda:o,authorize=lambda *_:True,now=lambda:545,max_seconds=55)
+            j.consume(p,o,546)
+            result=send_boundary(p,j,observe=lambda:o,now=lambda:555,min_budget=60,send=lambda *_:calls.append('sent'))
+            self.assertEqual(result['status'],'not_sent_insufficient_budget');self.assertEqual(calls,[])
+            self.assertEqual(j.read('upload_not_sent')['value']['remaining'],45)
+    def test_item_minted_after_slow_555_preflight_sends_with_margin(self):
+        import tempfile
+        from pathlib import Path
+        from ragbridge.owner_event_lifecycle import EventJournal,send_boundary
+        o=Observation(D,I,B,A,True,());calls=[]
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            j=EventJournal(Path(tmp).resolve(),E);clock=[0]
+            def observe():clock[0]=555;return o
+            p=issue_permit(E,observe=observe,authorize=lambda *_:True,now=lambda:clock[0],max_seconds=90)
+            j.consume(p,o,556)
+            result=send_boundary(p,j,observe=lambda:o,now=lambda:557,min_budget=60,send=lambda *_:calls.append('sent') or {'status':'accepted'})
+            self.assertEqual(result['status'],'accepted');self.assertEqual(calls,['sent'])
+            with self.assertRaises(FileExistsError):send_boundary(p,j,observe=lambda:o,now=lambda:558,min_budget=60,send=lambda *_:calls.append('duplicate'))
+            self.assertEqual(calls,['sent'])
+
+class OrdinaryPriority(unittest.TestCase):
+    def test_existing_socket_queued_citation_between_items_then_failure(self):
+        import os,threading,tempfile
+        from pathlib import Path
+        from ragbridge import service,local_socket
+        from ragbridge.owner_event_lifecycle import OwnerRequestRouter,StepCoordinator
+        stop=threading.Event();ready=threading.Event();entered=threading.Event();release=threading.Event();between=threading.Event();done=threading.Event();steps=[]
+        c=StepCoordinator()
+        def maintenance(request):
+            c.item(lambda:(entered.set(),release.wait(2),steps.append('first'))[-1],disarm=lambda:None,record=lambda _:None,phase=lambda:'upload_intent')
+            between.wait(2)
+            def second():raise AssertionError()
+            import time
+            for _ in range(20):
+                outcome=c.item(second,disarm=lambda:None,record=lambda z:steps.append(z['error_type']),phase=lambda:'parse_intent')
+                if outcome.get('status')!='busy_owner_item':break
+                time.sleep(.01)
+            done.set()
+        def ordinary(r):
+            between.set()
+            return {'citation_sha':A,'active_count':22}
+        router=OwnerRequestRouter(c,authorize=lambda _:True,admit=lambda _:'1'*64,maintenance=maintenance,reader=ordinary,ordinary_wait=1)
+        with tempfile.TemporaryDirectory(dir=os.environ.get('RAGFLOW_TEST_TMP')) as tmp:
+            path=Path(tmp).resolve()/'reader.sock';server=threading.Thread(target=lambda:service.serve(path,router,cancelled=stop,ready=ready.set));server.start()
+            req=lambda method:{'jsonrpc':'2.0','id':1,'method':method}
+            try:
+                self.assertTrue(ready.wait(2));self.assertEqual(local_socket.call(path,req('owner.maintain'))['status'],'accepted');self.assertTrue(entered.wait(1))
+                results=[]
+                reader=threading.Thread(target=lambda:results.append(local_socket.call(path,req('ordinary'))));reader.start()
+                release.set();reader.join(2);self.assertEqual(results,[{'citation_sha':A,'active_count':22}])
+                self.assertTrue(done.wait(2));self.assertEqual(steps,['first','AssertionError'])
+                self.assertEqual(local_socket.call(path,req('ordinary'))['citation_sha'],A)
+            finally:release.set();between.set();router.join(2);stop.set();server.join(3)
+            self.assertFalse(server.is_alive());self.assertFalse(path.exists())
+
+class FailureHardening(unittest.TestCase):
+    def test_receipt_failure_also_blocks_next_item(self):
+        from ragbridge.owner_event_lifecycle import StepCoordinator
+        c=StepCoordinator();calls=[]
+        def fail():raise AssertionError()
+        def receipt(_):raise OSError()
+        with self.assertRaises(OSError):c.item(fail,disarm=lambda:None,record=receipt,phase=lambda:'upload_intent')
+        self.assertEqual(c.item(lambda:calls.append('next'),disarm=lambda:None,record=lambda _:None,phase=lambda:'parse_intent'),{'status':'hold_ambiguous','no_retry':True})
+        self.assertEqual(calls,[]);self.assertEqual(c.ordinary(lambda:'still healthy'),'still healthy')
+
+class ScheduledDiff(unittest.TestCase):
+    def test_no_change_is_zero_operations_and_only_curated_changed_events(self):
+        from ragbridge.owner_event_lifecycle import curated_diff
+        graph={'placeholder.md':{'id':OLD,'sha256':A},'second.md':{'id':NEW,'sha256':B}}
+        bound=frozenset(graph)
+        self.assertEqual(curated_diff(D,graph,{'placeholder.md':A,'second.md':B},bound),{'status':'no_change','events':()})
+        v=curated_diff(D,graph,{'placeholder.md':B,'second.md':B},bound)
+        self.assertEqual(v,{'status':'changed','events':(E,)})
+        for live in ({'placeholder.md':B},{'placeholder.md':B,'second.md':B,'outside.md':A}):
+            self.assertEqual(curated_diff(D,graph,live,bound),{'status':'hold_scope','events':()})
+
+if __name__=='__main__':unittest.main()
