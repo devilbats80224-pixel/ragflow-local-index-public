@@ -425,6 +425,10 @@ class HeldCompletedRecovery(unittest.TestCase):
             self.assertEqual(calls,[])
             self.assertEqual(c.reconcile_completed(E,j,observe=lambda:completed,native_proof=lambda *_:proof,verify_native=lambda *_:None,reconcile_readonly=reconcile,verify_complete=verify_complete)['status'],'hold_ambiguous')
             self.assertEqual(calls,[])
+            for bad_native in (native|{'old_id':'9'*32},native|{'status':'RUNNING'},native|{'chunk_count':0}):
+                bad_proof=proof|{'native_observation':bad_native}
+                self.assertEqual(c.reconcile_completed(E,j,observe=lambda:completed,native_proof=lambda *_:bad_proof,verify_native=lambda *_:'3'*64,reconcile_readonly=lambda *_:self.fail('malformed native before callback'),verify_complete=verify_complete)['status'],'hold_ambiguous')
+            self.assertEqual(calls,[])
             self.assertEqual(c.reconcile_completed(E,j,observe=lambda:completed,native_proof=lambda *_:proof,verify_native=lambda *_:'3'*64,reconcile_readonly=reconcile,verify_complete=lambda *_:None)['status'],'hold_ambiguous')
             self.assertEqual(calls,['read-only citation'])
             self.assertEqual(c.reconcile_completed(E,j,observe=lambda:self.fail('no pending observation after durable complete'),native_proof=lambda *_:self.fail('no duplicate native proof'),verify_native=lambda *_:self.fail('no duplicate pending verify'),reconcile_readonly=lambda *_:self.fail('no duplicate callback'),verify_complete=verify_complete)['status'],'verified_active_event')

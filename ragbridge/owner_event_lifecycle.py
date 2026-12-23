@@ -384,6 +384,7 @@ class StepCoordinator:
                 attested=native_proof(event,o)
                 if type(attested) is not dict or attested.get('native_id')!=doc or attested.get('source_sha')!=source or not _hex(attested.get('proof_sha'),HEX64):return hold
                 native=attested['native_observation']
+                if native!={'dataset':event.dataset,'old_id':event.old_id,'old_sha':event.old_sha,'new_id':doc,'new_sha':source,'status':'COMPLETED','chunk_count':native['chunk_count'],'proof_sha':native['proof_sha']} or type(native['chunk_count']) is not int or native['chunk_count']<=0 or native['proof_sha']!=attested['proof_sha']:return hold
                 if verify_native(event,o,attested)!=attested['proof_sha'] or observe()!=o:return hold
                 result=reconcile_readonly(event,o,attested)
                 if type(result) is not dict or result.get('status')!='verified_active_event' or type(result.get('native_writes')) is not int or result['native_writes']!=0 or not _hex(result.get('graph'),HEX64):return hold
