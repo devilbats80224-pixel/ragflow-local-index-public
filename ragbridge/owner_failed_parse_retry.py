@@ -279,3 +279,24 @@ def terminal_queue_projection(*,dataset,graph,archive,journal,receipt,event,rows
         _need(type(task) is dict and set(task)=={'document','dataset','task'} and task['dataset']==dataset and task['document'] in extra and _hex(task['task'],32) and task['task']!=f['task'] and task['task'] not in seen)
         seen.add(task['task'])
     return [row.copy() for row in rows if row['id']!=held]
+
+
+@dataclass(frozen=True, init=False)
+class TerminalArchiveBinding:
+    """Identity-only fence for a terminal witness during one archive check.
+
+    This value is not a native proof or a receipt. Callers still execute the
+    complete terminal/body/queue proof independently for each invocation.
+    """
+    _witness:object
+    _receipt_digest:str
+
+    def __init__(self,witness,receipt):
+        _need(witness is not None and type(receipt) is dict and _hex(receipt.get('sha'),64))
+        object.__setattr__(self,'_witness',witness)
+        object.__setattr__(self,'_receipt_digest',_digest(receipt))
+
+    def require(self,attached):
+        _need(type(attached) is tuple and len(attached)==2
+              and attached[0] is self._witness
+              and type(attached[1]) is dict and _digest(attached[1])==self._receipt_digest)
