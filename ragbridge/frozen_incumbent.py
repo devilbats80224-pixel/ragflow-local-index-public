@@ -206,6 +206,12 @@ class PinnedDockerInvocation:
     def run(self,args,**kw):
         if 'env' in kw:raise ValueError("ambient Docker env rejected")
         result=self.api.run(self.argv(args),env={},**kw);self.argv(args);return result
+    def run_guarded(self,args,*,before_dispatch,**kw):
+        """Existing immutable run route only. Check final native permit AFTER host/argv proof."""
+        if 'env' in kw or not callable(before_dispatch):raise ValueError("exact guarded local run required")
+        argv=self.argv(args)
+        if argv[3]!='run' or before_dispatch() is not True:raise ValueError("native dispatch held before subprocess")
+        result=self.api.run(argv,env={},**kw);self.argv(args);return result
 
 
 def verify_reviewed_sources(expected,live,*,head_match,clean):

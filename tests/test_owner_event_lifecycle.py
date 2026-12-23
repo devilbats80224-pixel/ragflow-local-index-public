@@ -1,5 +1,5 @@
 import unittest
-from ragbridge.owner_event_lifecycle import Event,Observation,Decision,NoEffect,Permit,Authorization,send_boundary,decide,run_isolated,issue_permit
+from ragbridge.owner_event_lifecycle import Event,Observation,Decision,NoEffect,Permit,Authorization,send_boundary,final_subprocess_guard,decide,run_isolated,issue_permit
 D='a'*32; OLD='b'*32; NEW='c'*32; A='d'*64; B='e'*64; I='f'*64
 E=Event(D,'placeholder.md',OLD,A,B)
 def auth(e,o,d):return Authorization(e.key,o.identity,d.action,d.native_id,'1'*64)
@@ -134,7 +134,7 @@ class RecoveryPermit(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
             j=EventJournal(Path(tmp).resolve(),E)
             first=j.issue(observe=lambda:o,authorize=auth,now=lambda:10,max_seconds=30)
-            j.consume(first,o,11,verify_authority=verify);send_boundary(first,j,verify_authority=verify,observe=lambda:o,now=lambda:12,min_budget=5,send=lambda *_:None)
+            j.consume(first,o,11,verify_authority=verify);send_boundary(first,j,verify_authority=verify,observe=lambda:o,now=lambda:12,min_budget=5,send=lambda p,m:final_subprocess_guard(p,j,marker=m,verify_live=lambda:True,now=lambda:12,min_budget=5))
             recovered=EventJournal(Path(tmp).resolve(),E)
             self.assertEqual(decide(E,actual,prior='upload_intent'),Decision('parse',NEW))
             with self.assertRaises(ValueError):recovered.issue(observe=lambda:actual,authorize=auth,now=lambda:100,max_seconds=30)
@@ -300,7 +300,7 @@ class FinalClockBoundary(unittest.TestCase):
             j=EventJournal(Path(tmp).resolve(),E)
             p=j.issue(observe=lambda:o,authorize=auth,now=lambda:0,max_seconds=90)
             j.consume(p,o,0,verify_authority=verify)
-            send_boundary(p,j,verify_authority=verify,observe=lambda:o,now=lambda:1,min_budget=60,send=lambda *_:None)
+            send_boundary(p,j,verify_authority=verify,observe=lambda:o,now=lambda:1,min_budget=60,send=lambda p,m:final_subprocess_guard(p,j,marker=m,verify_live=lambda:True,now=lambda:1,min_budget=60))
             j.attest_upload(actual,native_proof_sha='2'*64,independent=lambda *_:'2'*64)
             p=j.issue(observe=lambda:actual,authorize=auth,now=lambda:100,max_seconds=90,verify_upload=lambda *_:'2'*64)
             j.consume(p,actual,100,verify_authority=verify,verify_upload=lambda *_:'2'*64)
@@ -323,5 +323,46 @@ class FinalClockBoundary(unittest.TestCase):
             out=send_boundary(p,j,verify_authority=verify,observe=lambda:o,now=lambda:next(clock),min_budget=60,send=lambda *_:calls.append('sent'))
             self.assertEqual(out['status'],'not_sent_insufficient_budget');self.assertEqual(calls,[])
             self.assertEqual(j.read('upload_not_sent')['value']['send_intent_sha'],j.read('upload_send_intent')['sha'])
+
+
+class ActualNativeDispatch(unittest.TestCase):
+    def test_host_check_consumes_last_margin_zero_subprocess(self):
+        import tempfile
+        from pathlib import Path
+        from ragbridge.owner_event_lifecycle import EventJournal,final_subprocess_guard
+        from ragbridge.frozen_incumbent import PinnedDockerInvocation
+        o=Observation(D,I,B,A,True,());clock=[0];calls=[]
+        prefix=['/fixture/docker','--host','unix:///fixture.sock'];args=prefix+['run','--rm','sha256:'+'a'*64,'python','-I','-B','-c','fixture']
+        class Fake:
+            def run(self,*a,**kw):calls.append(a)
+        def host():clock[0]=45;return True
+        inv=PinnedDockerInvocation(prefix,host,subprocess_api=Fake())
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            j=EventJournal(Path(tmp).resolve(),E);p=j.issue(observe=lambda:o,authorize=auth,now=lambda:0,max_seconds=90);j.consume(p,o,0,verify_authority=verify)
+            def stock(permit,marker):
+                return inv.run_guarded(args,before_dispatch=lambda:final_subprocess_guard(permit,j,marker=marker,verify_live=lambda:True,now=lambda:clock[0],min_budget=60))
+            with self.assertRaises(ValueError):send_boundary(p,j,verify_authority=verify,observe=lambda:o,now=lambda:clock[0],min_budget=60,send=stock)
+            self.assertEqual(calls,[]);self.assertEqual(j.read('upload_not_sent')['value']['remaining'],45)
+            self.assertIsNone(j.maybe('upload_native_dispatch'))
+
+
+class ColdEventIdentity(unittest.TestCase):
+    def test_discover_exact_event_identity_from_immutable_journal(self):
+        import tempfile
+        from pathlib import Path
+        from ragbridge.owner_event_lifecycle import EventJournal
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            root=Path(tmp).resolve();j=EventJournal(root,E);o=Observation(D,I,B,A,True,())
+            self.assertEqual(EventJournal.discover(root),())
+            j.issue(observe=lambda:o,authorize=auth,now=lambda:0,max_seconds=90)
+            self.assertEqual(EventJournal.discover(root),(E,))
+            self.assertEqual(j.read('event_identity')['value']['path'],E.path)
+
+
+    def test_recurrent_same_content_has_unique_event_generation_but_same_native_name(self):
+        a=Event(D,'placeholder.md',OLD,A,B,'1'*64)
+        b=Event(D,'placeholder.md',OLD,A,B,'2'*64)
+        self.assertNotEqual(a.key,b.key)
+        self.assertEqual(a.native_name,b.native_name)
 
 if __name__=='__main__':unittest.main()

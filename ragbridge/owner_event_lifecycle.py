@@ -15,10 +15,11 @@ class Event:
     old_id:str
     old_sha:str
     new_sha:str
+    generation:str|None=None
     def __post_init__(self):
         if not (_hex(self.dataset,HEX32) and _hex(self.old_id,HEX32) and
                 _hex(self.old_sha,HEX64) and _hex(self.new_sha,HEX64) and
-                self.old_sha!=self.new_sha and isinstance(self.path,str) and
+                self.old_sha!=self.new_sha and (self.generation is None or _hex(self.generation,HEX64)) and isinstance(self.path,str) and
                 self.path.endswith('.md') and not self.path.startswith('/') and
                 '..' not in self.path.split('/') and '\0' not in self.path):
             raise ValueError('event identity')
@@ -146,7 +147,7 @@ class EventJournal:
             raise ValueError('journal directory')
         self.root=root;self.event=event;self.identity=(info.st_dev,info.st_ino)
     def _name(self,phase):
-        if phase not in ('upload_intent','parse_intent','native_observation','citation','no_effect','complete','hold','upload_permit','parse_permit','recovery_upload_permit','upload_send_intent','parse_send_intent','recovery_upload_send_intent','upload_not_sent','parse_not_sent','recovery_upload_not_sent','upload_issued','parse_issued','recovery_upload_issued','recovery_upload_intent','upload_observation','upload_dispatch_claim','parse_dispatch_claim','recovery_upload_dispatch_claim'):
+        if phase not in ('upload_intent','parse_intent','native_observation','citation','no_effect','complete','hold','upload_permit','parse_permit','recovery_upload_permit','upload_send_intent','parse_send_intent','recovery_upload_send_intent','upload_not_sent','parse_not_sent','recovery_upload_not_sent','upload_issued','parse_issued','recovery_upload_issued','recovery_upload_intent','upload_observation','upload_dispatch_claim','parse_dispatch_claim','recovery_upload_dispatch_claim','upload_native_dispatch','parse_native_dispatch','recovery_upload_native_dispatch','event_identity','reuse_authority'):
             raise ValueError('journal phase')
         return self.event.key+'-'+phase+'.json'
     def _directory(self):
@@ -183,10 +184,40 @@ class EventJournal:
                 pin=lambda x:(x.st_dev,x.st_ino,x.st_size,x.st_mtime_ns,x.st_ctime_ns)
                 if len(raw)!=before.st_size or pin(before)!=pin(after) or pin(before)!=pin(path):raise ValueError('journal receipt changed')
             z=json.loads(raw)
-            if type(z) is not dict or set(z)!={'event','phase','value'} or z['event']!=self.event.key or z['phase']!=phase:
+            if type(z) is not dict or set(z)!={'event','phase','value'} or z['event']!=self.event.key or z['phase']!=phase or json.dumps(z,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode()!=raw:
                 raise ValueError('journal receipt mismatch')
             return {'sha':hashlib.sha256(raw).hexdigest(),'value':z['value']}
         finally:os.close(fd)
+    @staticmethod
+    def discover(root):
+        """Read-only exact event identity inventory, never infer records from current source paths."""
+        import os,stat
+        from pathlib import Path
+        if not isinstance(root,Path) or root.resolve()!=root:raise ValueError('journal directory')
+        d=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            ds=os.fstat(d);require=lambda x:None if x else (_ for _ in ()).throw(ValueError('event inventory held'))
+            require(ds.st_uid==os.geteuid() and not ds.st_mode&0o077)
+            with os.scandir(d) as scan:
+                entries=[x.name for x in scan]
+            require(len(entries)<=16384 and all(re.fullmatch(r'[a-f0-9]{64}-[a-z_]+\.json',x) for x in entries))
+            found={}
+            for name in sorted(n for n in entries if n.endswith('-event_identity.json')):
+                fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=d)
+                with os.fdopen(fd,'rb') as f:
+                    a=os.fstat(f.fileno());require(stat.S_ISREG(a.st_mode) and a.st_uid==os.geteuid() and stat.S_IMODE(a.st_mode)==0o600 and a.st_nlink==1 and 0<a.st_size<=16384)
+                    raw=f.read(16385);b=os.fstat(f.fileno());c=os.stat(name,dir_fd=d,follow_symlinks=False)
+                    pin=lambda x:(x.st_dev,x.st_ino,x.st_size,x.st_mtime_ns,x.st_ctime_ns)
+                    require(len(raw)==a.st_size and pin(a)==pin(b)==pin(c))
+                x=json.loads(raw);event=Event(**x['value'])
+                require(json.dumps(x,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode()==raw and set(x)=={'event','phase','value'} and x['event']==event.key and x['phase']=='event_identity' and name==event.key+'-event_identity.json' and event.key not in found)
+                found[event.key]=event
+            require({x[:64] for x in entries}==set(found))
+            for name in entries:
+                key,phase=name.split('-',1)
+                require(EventJournal(root,found[key])._name(phase[:-5])==name)
+            return tuple(found[k] for k in sorted(found))
+        finally:os.close(d)
     def maybe(self,phase):
         try:return self.read(phase)
         except FileNotFoundError:return None
@@ -209,6 +240,9 @@ class EventJournal:
             return True
         permit=issue_permit(self.event,observe=observe,authorize=attest,now=now,max_seconds=max_seconds,prior=prior,no_effect=no_effect)
         key='recovery_upload' if permit.recovered is not None else permit.operation
+        identity=self.maybe('event_identity')
+        if identity is None:self.record('event_identity',asdict(self.event))
+        elif identity['value']!=asdict(self.event):raise ValueError('event identity changed')
         if permit.recovered is not None:
             proof=self.maybe('no_effect')
             if not proof or proof['value']!=asdict(permit.recovered):raise ValueError('durable no-effect required')
@@ -237,8 +271,8 @@ class EventJournal:
         evidence=self.maybe('upload_observation')
         if not evidence or not callable(verify) or not _valid(self.event,obs) or len(obs.rows)!=1:return False
         x=evidence['value'];key='recovery_upload' if self.maybe('recovery_upload_send_intent') else 'upload'
-        intent=self.maybe(key+'_intent');sent=self.maybe(key+'_send_intent')
-        return (intent is not None and sent is not None and x.get('intent_sha')==intent['sha'] and x.get('send_sha')==sent['sha'] and x.get('native_id')==doc==obs.rows[0][0] and x.get('source_sha')==self.event.new_sha==obs.rows[0][1] and x.get('identity')==obs.identity and _hex(x.get('native_proof_sha'),HEX64) and verify(self.event,obs,x.copy())==x['native_proof_sha'])
+        intent=self.maybe(key+'_intent');sent=self.maybe(key+'_send_intent');actual=self.maybe(key+'_native_dispatch')
+        return (actual is not None and x.get('native_dispatch_sha')==actual['sha'] and intent is not None and sent is not None and x.get('intent_sha')==intent['sha'] and x.get('send_sha')==sent['sha'] and x.get('native_id')==doc==obs.rows[0][0] and x.get('source_sha')==self.event.new_sha==obs.rows[0][1] and x.get('identity')==obs.identity and _hex(x.get('native_proof_sha'),HEX64) and verify(self.event,obs,x.copy())==x['native_proof_sha'])
     def attest_upload(self,observation,*,native_proof_sha,independent):
         if not _valid(self.event,observation) or len(observation.rows)!=1 or not _hex(native_proof_sha,HEX64):
             raise ValueError('owned upload observation')
@@ -246,10 +280,10 @@ class EventJournal:
         if sha!=self.event.new_sha or doc==self.event.old_id:raise ValueError('owned upload identity')
         key='recovery_upload' if self.maybe('recovery_upload_send_intent') else 'upload'
         if self.maybe(key+'_not_sent'):raise ValueError('native upload was not sent')
-        intent=self.read(key+'_intent');sent=self.read(key+'_send_intent');permit=self.read(key+'_permit')
-        if sent['value']['intent_sha']!=intent['sha'] or intent['value']['permit_sha']!=permit['sha'] or permit['value']['permit']['identity']!=observation.identity:
+        intent=self.read(key+'_intent');sent=self.read(key+'_send_intent');permit=self.read(key+'_permit');actual=self.maybe(key+'_native_dispatch')
+        if actual is None or actual['value']['send_intent_sha']!=sent['sha'] or actual['value']['intent_sha']!=intent['sha'] or sent['value']['intent_sha']!=intent['sha'] or intent['value']['permit_sha']!=permit['sha'] or permit['value']['permit']['identity']!=observation.identity:
             raise ValueError('native upload not attributable to this attempt')
-        evidence={'intent_sha':intent['sha'],'send_sha':sent['sha'],'native_id':doc,'source_sha':sha,'status':status,'identity':observation.identity,'native_proof_sha':native_proof_sha}
+        evidence={'intent_sha':intent['sha'],'send_sha':sent['sha'],'native_id':doc,'source_sha':sha,'status':status,'identity':observation.identity,'native_proof_sha':native_proof_sha,'native_dispatch_sha':actual['sha']}
         if independent(self.event,observation,evidence.copy())!=native_proof_sha:raise ValueError('independent native upload proof')
         return self.record('upload_observation',evidence)
     def attest_no_effect(self,proof,*,independent):
@@ -360,6 +394,28 @@ def send_boundary(permit,journal,*,observe,now,min_budget,send,verify_authority,
     if margin<min_budget:return not_sent('insufficient_budget',margin,marker)
     if not permit.valid(journal.event,obs,t):return not_sent('binding_changed',margin,marker)
     return send(permit,marker)
+
+def final_subprocess_guard(permit,journal,*,marker,verify_live,now,min_budget):
+    """Call from pinned transport after its host/argv check and immediately before api.run.
+    Exclusive actual-dispatch ancestry. A late guard writes NOT_SENT and never dispatches.
+    """
+    if type(permit) is not Permit or type(journal) is not EventJournal or not _hex(marker,HEX64) or not callable(verify_live) or not type(min_budget) is int or not 1<=min_budget<=300:
+        return False
+    key='recovery_upload' if permit.recovered is not None else permit.operation
+    sent=journal.read(key+'_send_intent');intent=journal.read(key+'_intent');consumed=journal.read(key+'_permit')
+    if sent['sha']!=marker or sent['value']['intent_sha']!=intent['sha'] or sent['value']['permit_sha']!=consumed['sha'] or consumed['value']['permit']!=asdict(permit) or journal.maybe(key+'_not_sent') is not None:
+        return False
+    live=verify_live() is True
+    t=now();remaining=permit.expires-t
+    def held(reason,remaining,dispatch=None):
+        journal.record(key+'_not_sent',{'intent_sha':intent['sha'],'dispatch_claim':sent['value']['dispatch_claim'],'send_intent_sha':marker,'native_dispatch_sha':dispatch,'remaining':remaining,'reason':reason,'native_send_invoked':False})
+        return False
+    if not live:return held('binding_changed',remaining)
+    if remaining<min_budget:return held('insufficient_budget',remaining)
+    actual=journal.record(key+'_native_dispatch',{'intent_sha':intent['sha'],'send_intent_sha':marker,'permit_sha':consumed['sha'],'minimum_budget':min_budget})
+    t=now();remaining=permit.expires-t
+    if remaining<min_budget:return held('insufficient_budget',remaining,actual)
+    return True
 
 def curated_diff(dataset,active_graph,current,curated):
     """Deterministic read-only schedule diff. Never grants authority to new paths or deletion."""
