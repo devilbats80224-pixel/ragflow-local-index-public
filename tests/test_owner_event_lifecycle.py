@@ -390,4 +390,42 @@ class FinalBudgetAndCompatibility(unittest.TestCase):
         b=curated_diff(D,graph,live,paths,generation='2'*64)['events'][0]
         self.assertNotEqual(a.key,b.key);self.assertEqual(a.native_name,b.native_name)
 
+class HeldCompletedRecovery(unittest.TestCase):
+    def test_held_completed_same_event_readonly_reconciliation(self):
+        import tempfile
+        from pathlib import Path
+        from ragbridge.owner_event_lifecycle import EventJournal,StepCoordinator
+        initial=Observation(D,I,B,A,True,());unstarted=Observation(D,I,B,A,True,((NEW,B,'UNSTART'),));completed=Observation(D,I,B,A,True,((NEW,B,'COMPLETED'),))
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            j=EventJournal(Path(tmp).resolve(),E)
+            u=j.issue(observe=lambda:initial,authorize=auth,now=lambda:0,max_seconds=90);j.consume(u,initial,1,verify_authority=verify)
+            def dispatch(p,marker):return final_subprocess_guard(p,j,marker=marker,verify_live=lambda:True,now=lambda:2,min_budget=30)
+            send_boundary(u,j,verify_authority=verify,observe=lambda:initial,now=lambda:2,min_budget=30,send=dispatch)
+            j.attest_upload(unstarted,native_proof_sha='2'*64,independent=lambda *_:'2'*64)
+            v=j.issue(observe=lambda:unstarted,authorize=auth,now=lambda:3,max_seconds=90,verify_upload=lambda *_:'2'*64);j.consume(v,unstarted,4,verify_authority=verify,verify_upload=lambda *_:'2'*64)
+            send_boundary(v,j,verify_authority=verify,verify_upload=lambda *_:'2'*64,observe=lambda:unstarted,now=lambda:5,min_budget=30,send=lambda p,marker:final_subprocess_guard(p,j,marker=marker,verify_live=lambda:True,now=lambda:5,min_budget=30))
+            c=StepCoordinator();calls=[]
+            def fail():raise ValueError('native parse response lost')
+            self.assertEqual(c.item(fail,event=E,disarm=lambda:None,record=lambda _:None,phase=lambda:'parse')['status'],'hold_ambiguous')
+            native={'dataset':D,'old_id':OLD,'old_sha':A,'new_id':NEW,'new_sha':B,'status':'COMPLETED','chunk_count':83,'proof_sha':'3'*64}
+            proof={'native_id':NEW,'source_sha':B,'proof_sha':'3'*64,'native_observation':native}
+            def reconcile(event,obs,attested):
+                calls.append('read-only citation')
+                import hashlib,json
+                graph={f'fixture-{n}.md':{'id':f'{n+100:032x}','sha256':'a'*64} for n in range(21)}|{E.path:{'id':NEW,'sha256':B}}
+                dig=hashlib.sha256(json.dumps(graph,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
+                citation={'event':E.key,'mode':'append','native':native,'parse_attempt':j.read('parse_send_intent')['sha'],'next_graph':dig,'active_citations':'4'*64,'archive':'5'*64}
+                j.record('citation',citation);j.record('complete',{'candidate':citation,'graph':graph})
+                return {'status':'verified_active_event','native_writes':0,'graph':dig}
+            def verify_complete(event,result):
+                return result['graph'] if j.read('complete')['value']['candidate']['next_graph']==result['graph'] and j.maybe('citation') else None
+            for bad in (Observation(D,I,B,A,True,()),Observation(D,I,B,A,True,((NEW,B,'RUNNING'),)),Observation(D,I,B,A,False,((NEW,B,'COMPLETED'),)),Observation(D,'9'*64,B,A,True,((NEW,B,'COMPLETED'),))):
+                self.assertEqual(c.reconcile_completed(E,j,observe=lambda bad=bad:bad,native_proof=lambda *_:proof,verify_native=lambda *_:'3'*64,reconcile_readonly=reconcile,verify_complete=verify_complete)['status'],'hold_ambiguous')
+            self.assertEqual(calls,[])
+            self.assertEqual(c.reconcile_completed(E,j,observe=lambda:completed,native_proof=lambda *_:proof,verify_native=lambda *_:None,reconcile_readonly=reconcile,verify_complete=verify_complete)['status'],'hold_ambiguous')
+            self.assertEqual(calls,[])
+            self.assertEqual(c.reconcile_completed(E,j,observe=lambda:completed,native_proof=lambda *_:proof,verify_native=lambda *_:'3'*64,reconcile_readonly=reconcile,verify_complete=verify_complete)['status'],'verified_active_event')
+            self.assertEqual(calls,['read-only citation'])
+            self.assertEqual(c.item(lambda:{'status':'next','native_writes':0},event=E,disarm=lambda:None,record=lambda _:None,phase=lambda:'next')['status'],'next')
+
 if __name__=='__main__':unittest.main()

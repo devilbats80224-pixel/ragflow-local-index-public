@@ -304,7 +304,7 @@ class StepCoordinator:
     """
     def __init__(self):
         from threading import Lock
-        self._lock=Lock();self._state=Lock();self._ordinary_waiters=0;self._held=False
+        self._lock=Lock();self._state=Lock();self._ordinary_waiters=0;self._held=False;self._held_event=None
     def ordinary(self,query,*,wait=0):
         if not isinstance(wait,(int,float)) or not 0<=wait<=10:raise ValueError('ordinary wait')
         with self._state:self._ordinary_waiters+=1
@@ -314,17 +314,73 @@ class StepCoordinator:
         if not acquired:return {'status':'busy_owner_item'}
         try:return query()
         finally:self._lock.release()
-    def item(self,attempt,*,disarm,record,phase):
+    def item(self,attempt,*,disarm,record,phase,event=None):
         with self._state:
             if self._ordinary_waiters or not self._lock.acquire(blocking=False):return {'status':'busy_owner_item'}
         try:
             if self._held:return {'status':'hold_ambiguous','no_retry':True}
             try:result=run_isolated(attempt,disarm=disarm,record=record,phase=phase)
             except BaseException:
-                self._held=True
+                self._held=True;self._held_event=event.key if type(event) is Event else None
                 raise
-            if isinstance(result,dict) and result.get('status','').startswith('hold'):self._held=True
+            if isinstance(result,dict) and result.get('status','').startswith('hold'):
+                self._held=True;self._held_event=event.key if type(event) is Event else None
             return result
+        finally:self._lock.release()
+
+    def held_for(self,event):
+        with self._state:return type(event) is Event and self._held and self._held_event==event.key
+    def reconcile_completed(self,event,journal,*,observe,native_proof,verify_native,reconcile_readonly,verify_complete):
+        """Only held exact completed parse -> independently cited active readback.
+
+        No permit issue, consume, dispatch, upload, parse or hold-reset API.
+        Any foreign/missing/inflight/ambiguous evidence keeps the original hold.
+        Callers supply the dedicated read-only citation path, not the writer step.
+        """
+        hold={'status':'hold_ambiguous','no_retry':True,'native_writes':0}
+        if type(event) is not Event or type(journal) is not EventJournal or journal.event!=event or not all(callable(f) for f in (observe,native_proof,verify_native,reconcile_readonly,verify_complete)):
+            return hold
+        with self._state:
+            if self._ordinary_waiters or not self._lock.acquire(blocking=False):return {'status':'busy_owner_item','native_writes':0}
+        try:
+            if not self._held or self._held_event!=event.key or journal.prior()!='parse_intent':return hold
+            o=observe()
+            if not _valid(event,o) or o.queue_empty is not True or len(o.rows)!=1 or decide(event,o,prior='parse_intent').action!='verify_citation':return hold
+            doc,source,status=o.rows[0]
+            if status!='COMPLETED' or source!=event.new_sha or doc==event.old_id:return hold
+            # Known accepted upload and actual dispatched parse; no NOT_SENT or
+            # inferred row. Every exact operation ancestry remains immutable.
+            identity=journal.read('event_identity')
+            if identity['value']!=asdict(event) or journal.maybe('parse_not_sent') is not None:return hold
+            upload=journal.read('upload_observation')['value'];uintent=journal.read('upload_intent');usent=journal.read('upload_send_intent');udispatch=journal.read('upload_native_dispatch')
+            if upload['identity']!=o.identity or upload['native_id']!=doc or upload['source_sha']!=source or upload['intent_sha']!=uintent['sha'] or upload['send_sha']!=usent['sha'] or upload['native_dispatch_sha']!=udispatch['sha'] or journal.maybe('upload_not_sent') is not None:return hold
+            uissued=journal.read('upload_issued');upermit=journal.read('upload_permit');up=upermit['value']['permit'];ua=uissued['value']['authorization']
+            if uissued['value']['permit']!=up or up['event_key']!=event.key or up['identity']!=o.identity or up['native_id'] is not None or up['operation']!='upload' or ua['event_key']!=event.key or ua['identity']!=o.identity or ua['operation']!='upload' or ua['native_id'] is not None or not _hex(ua['authority_sha'],HEX64):return hold
+            if upermit['value']['issued_sha']!=uissued['sha'] or uintent['value']['issued_sha']!=uissued['sha'] or uintent['value']['permit_sha']!=upermit['sha'] or usent['value']['intent_sha']!=uintent['sha'] or usent['value']['permit_sha']!=upermit['sha'] or udispatch['value']['intent_sha']!=uintent['sha'] or udispatch['value']['send_intent_sha']!=usent['sha'] or udispatch['value']['permit_sha']!=upermit['sha']:return hold
+
+            issued=journal.read('parse_issued');permit=journal.read('parse_permit');intent=journal.read('parse_intent');sent=journal.read('parse_send_intent');dispatch=journal.read('parse_native_dispatch');pv=permit['value']['permit'];auth=issued['value']['authorization']
+            if issued['value']['permit']!=pv or pv['event_key']!=event.key or pv['identity']!=o.identity or pv['native_id']!=doc or pv['operation']!='parse' or auth['event_key']!=event.key or auth['identity']!=o.identity or auth['native_id']!=doc or auth['operation']!='parse' or not _hex(auth['authority_sha'],HEX64):return hold
+            if permit['value']['issued_sha']!=issued['sha'] or intent['value']['issued_sha']!=issued['sha'] or intent['value']['permit_sha']!=permit['sha'] or sent['value']['intent_sha']!=intent['sha'] or sent['value']['permit_sha']!=permit['sha'] or dispatch['value']['intent_sha']!=intent['sha'] or dispatch['value']['send_intent_sha']!=sent['sha'] or dispatch['value']['permit_sha']!=permit['sha']:return hold
+            for key,claimed,issued_permit,attempt,send,native_dispatch in (('upload',usent,upermit,uintent,usent,udispatch),('parse',sent,permit,intent,sent,dispatch)):
+                claim=journal.read(key+'_dispatch_claim')
+                if claimed['value']['dispatch_claim']!=claim['sha'] or native_dispatch['value']['minimum_budget']!=send['value']['minimum_budget']:return hold
+            attested=native_proof(event,o)
+            if type(attested) is not dict or attested.get('native_id')!=doc or attested.get('source_sha')!=source or not _hex(attested.get('proof_sha'),HEX64):return hold
+            native=attested['native_observation']
+            if native!={'dataset':event.dataset,'old_id':event.old_id,'old_sha':event.old_sha,'new_id':doc,'new_sha':source,'status':'COMPLETED','chunk_count':native['chunk_count'],'proof_sha':attested['proof_sha']} or type(native['chunk_count']) is not int or native['chunk_count']<=0:return hold
+            if verify_native(event,o,attested)!=attested['proof_sha'] or observe()!=o:return hold
+            result=reconcile_readonly(event,o,attested)
+            if type(result) is not dict or result.get('status')!='verified_active_event' or type(result.get('native_writes')) is not int or result['native_writes']!=0 or not _hex(result.get('graph'),HEX64):return hold
+            citation=journal.read('citation')['value'];complete=journal.read('complete')['value'];graph=complete['graph']
+            if complete['candidate']!=citation or citation['event']!=event.key or citation['mode']!='append' or citation['native']!=native or citation['parse_attempt']!=sent['sha'] or citation['next_graph']!=result['graph'] or not _hex(citation['active_citations'],HEX64) or not _hex(citation['archive'],HEX64):return hold
+            if type(graph) is not dict or len(graph)!=22 or graph.get(event.path)!={'id':doc,'sha256':source} or len({x['id'] for x in graph.values()})!=22 or event.old_id in {x['id'] for x in graph.values()} or hashlib.sha256(json.dumps(graph,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()!=result['graph']:return hold
+            # The caller independently verifies the resulting native archive and citation graph.
+            # Once active, the former pending row is no longer in the pending observation.
+            if verify_complete(event,result)!=result['graph']:return hold
+            self._held=False;self._held_event=None
+            return result
+        except (AssertionError,TimeoutError,OSError,ValueError,RuntimeError,TypeError,KeyError,AttributeError):
+            return hold
         finally:self._lock.release()
 
 class OwnerRequestRouter:
