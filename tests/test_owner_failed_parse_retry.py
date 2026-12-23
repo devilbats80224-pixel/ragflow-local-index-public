@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from dataclasses import replace
+from copy import deepcopy
 from ragbridge.owner_event_lifecycle import Event,EventJournal,Observation,Authorization,send_boundary,final_subprocess_guard
 from ragbridge.owner_failed_parse_retry import FailedParseObservation,RetryAuthorization,issue_retry,prepare_retry,final_retry_guard,retry_request,completed_retry_attempt
 D='a'*32;OLD='b'*32;NEW='c'*32;A='d'*64;B='e'*64;I='f'*64;J='0'*64;TASK='1'*32;LOG='2'*32;NEWLOG='3'*32;CORRECTION='4'*64;POLICY='5'*64;ERROR='6'*64;AUTH='7'*64
@@ -245,3 +246,19 @@ class Test(unittest.TestCase):
         for foreign in (pending|{'tasks':[{'document':NEW,'dataset':D,'task':TASK}]},pending|{'tasks':[{'document':doc,'dataset':D,'task':TASK}]},pending|{'tasks':[{'document':doc,'dataset':'0'*32,'task':task}]}):
             with self.assertRaises(ValueError):project(rows+[failed,running],foreign)
         with self.assertRaises(ValueError):project(rows+[failed],ev=E)
+
+class ExactTerminalArchiveBindingTests(unittest.TestCase):
+    def test_receipt_copy_is_valid_but_another_witness_or_modified_receipt_is_not(self):
+        from ragbridge.owner_failed_parse_retry import TerminalArchiveBinding
+        witness=object();receipt={'sha':'a'*64,'value':{'proof':'b'*64}}
+        pin=TerminalArchiveBinding(witness,receipt)
+        pin.require((witness,deepcopy(receipt)))
+        for wrong in ((object(),deepcopy(receipt)),(witness,{'sha':'a'*64,'value':{'proof':'c'*64}}),None, [witness,receipt],(witness,receipt,None)):
+            with self.assertRaises(ValueError):pin.require(wrong)
+    def test_late_mutation_cannot_become_its_own_expected_value(self):
+        from ragbridge.owner_failed_parse_retry import TerminalArchiveBinding
+        witness=object();receipt={'sha':'a'*64,'value':{'proof':'b'*64}}
+        pin=TerminalArchiveBinding(witness,receipt)
+        pin.require((witness,receipt))
+        receipt['value']['proof']='c'*64
+        with self.assertRaises(ValueError):pin.require((witness,receipt))
