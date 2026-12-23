@@ -42,20 +42,51 @@ jobs:
           key="$(printf '%s' "$url" | shasum -a 1 | awk '{print $1}')"
           curl --fail --silent --show-error --location --max-time 30 "$url" -o "$out/tokenizer-cache/$key"
           test "$(shasum -a 256 "$out/tokenizer-cache/$key" | awk '{print $1}')" = 223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7
-      - name: Build public synthetic fixture against exact vendor lock
+      - name: Build Linux public synthetic fixture against exact vendor lock
         shell: bash
         run: |
           set -euo pipefail
-          work="$RUNNER_TEMP/ragflow-vendor"
-          out="$RUNNER_TEMP/vendor-fixture-artifact"
-          cd "$work"
-          test "$(go env GOOS)" = linux
+          cd "$RUNNER_TEMP/ragflow-vendor"
+          actual="$(go env GOOS)"
+          echo "Expected native build OS linux; actual $actual"
+          test "$actual" = linux
           CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false -o "$RUNNER_TEMP/ragflow-offline-fixture-linux" ./cmd/public_vendor_offline_fixture
+          test -s "$RUNNER_TEMP/ragflow-offline-fixture-linux"
+          echo 'Linux fixture build succeeded.'
+      - name: Crossbuild exact Darwin ARM64 fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ragflow-vendor"
+          out="$RUNNER_TEMP/vendor-fixture-artifact"
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -mod=readonly -trimpath -buildvcs=false -o "$out/ragflow-offline-fixture" ./cmd/public_vendor_offline_fixture
-          file "$out/ragflow-offline-fixture" > "$out/darwin-file.txt"
-          grep -Eq 'Mach-O 64-bit executable arm64' "$out/darwin-file.txt"
-          printf '%s\n' 'Darwin ARM64 cross-compiled only; local synthetic execution not yet verified' > "$out/darwin-runtime-status.txt"
+          test -s "$out/ragflow-offline-fixture"
           git diff --exit-code -- go.mod go.sum
+          echo 'Darwin target crossbuild and immutable vendor lock succeeded.'
+      - name: Verify actual Darwin executable architecture and build metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/vendor-fixture-artifact"
+          file "$out/ragflow-offline-fixture" | tee "$out/darwin-file.txt"
+          go version -m "$out/ragflow-offline-fixture" > "$out/darwin-go-build.txt"
+          python3 - "$out/ragflow-offline-fixture" "$out/darwin-go-build.txt" <<'PY'
+          import pathlib,struct,sys
+          path=pathlib.Path(sys.argv[1])
+          with path.open('rb') as f: header=f.read(32)
+          assert len(header)==32, f"expected 32-byte Mach-O64 header; actual {len(header)}"
+          magic,cpu,subtype,filetype,*_=struct.unpack('<8I',header)
+          print(f"Expected Mach-O64 little-endian magic=0xfeedfacf ARM64 CPU=0x0100000c executable filetype=2; actual magic={magic:#x} CPU={cpu:#x} subtype={subtype:#x} filetype={filetype}")
+          assert (magic,cpu,filetype)==(0xfeedfacf,0x0100000c,2), "incorrect Darwin executable format or architecture"
+          metadata=pathlib.Path(sys.argv[2]).read_text().splitlines()
+          builds=[parts[1] for x in metadata if len(parts:=x.strip().split(None,1))==2 and parts[0]=='build']
+          for expected in ('GOOS=darwin','GOARCH=arm64','CGO_ENABLED=0'):
+              key=expected.split('=',1)[0]
+              matches=[x for x in builds if x.startswith(key+'=')]
+              print(f'Expected {expected}; actual {matches}')
+              assert matches==[expected], f'wrong Go build metadata {key}'
+          PY
+          printf '%s\n' 'Darwin ARM64 cross-compiled only; local synthetic execution not yet verified' > "$out/darwin-runtime-status.txt"
           go version > "$out/go-version.txt"
           printf '%s\n' db1cd5929a7885a3074547791f5ecc4d2f891739 > "$out/vendor-commit.txt"
           printf '%s\n' 36ddc474cdc6c4558d0ee42bfc3a5cdd5289ce9f > "$out/vendor-tree.txt"
@@ -80,7 +111,7 @@ jobs:
           print('Verified deterministic public synthetic parser/chunker/embedding mapping:',v['chunks'],'chunks',len(v['batches']),'batches')
           PY
           cd "$out"
-          shasum -a 256 ragflow-offline-fixture tokenizer-cache/* public-fixture.json go-version.txt vendor-commit.txt vendor-tree.txt darwin-file.txt darwin-runtime-status.txt > SHA256SUMS
+          shasum -a 256 ragflow-offline-fixture tokenizer-cache/* public-fixture.json go-version.txt vendor-commit.txt vendor-tree.txt darwin-file.txt darwin-go-build.txt darwin-runtime-status.txt > SHA256SUMS
       - name: Publish public-only offline fixture artifact
         uses: actions/upload-artifact@v4
         with:
