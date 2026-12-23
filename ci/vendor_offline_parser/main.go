@@ -15,7 +15,9 @@ import (
  "os"
  "path/filepath"
  "regexp"
+ "runtime"
  "strconv"
+ "syscall"
  "strings"
  "unicode/utf8"
 
@@ -61,12 +63,13 @@ func quote(s string) string {
  }
  b.WriteByte('"');return b.String()
 }
-func payloadHash(model string,texts []string) string {
+func payloadBytes(model string,texts []string) []byte {
  var b strings.Builder;b.WriteString("{\"input\":[")
  for i,s:=range texts { if i>0 {b.WriteByte(',')}; b.WriteString(quote(s)) }
  b.WriteString("],\"model\":");b.WriteString(quote(model));b.WriteByte('}')
- return sha([]byte(b.String()))
+ return []byte(b.String())
 }
+func payloadHash(model string,texts []string) string { return sha(payloadBytes(model,texts)) }
 var tableTags=regexp.MustCompile(`</?(table|td|caption|tr|th)( [^<>]{0,12})?>`)
 func clean(s string) string {return strings.TrimSpace(tableTags.ReplaceAllString(s," "))}
 type Batch struct {SHA string `json:"payload_sha"`; Count int `json:"input_count"`}
@@ -91,9 +94,30 @@ func run() Result {
  // approved offline local candidate may be supplied on stdin; only its
  // expected SHA plus an explicit exact counter and declared limit are
  // accepted. No remote service, credentials or model invocation exist.
- synthetic:=len(os.Args)==2&&os.Args[1]=="--synthetic-only"
- local:=len(os.Args)==6&&os.Args[1]=="--local-candidate"
+ syntheticOnly:=len(os.Args)==2&&os.Args[1]=="--synthetic-only"
+ syntheticAudit:=len(os.Args)==4&&os.Args[1]=="--synthetic-audit"
+ localOnly:=len(os.Args)==6&&os.Args[1]=="--local-candidate"
+ localAudit:=len(os.Args)==8&&os.Args[1]=="--local-audit"
+ synthetic:=syntheticOnly||syntheticAudit;local:=localOnly||localAudit
  need(synthetic||local)
+ var audit *os.File;target:=""
+ if syntheticAudit||localAudit {
+  target=os.Args[len(os.Args)-2];need(regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(target))
+  fd,err:=strconv.Atoi(os.Args[len(os.Args)-1]);need(err==nil&&fd>=3&&fd<=64)
+  audit=os.NewFile(uintptr(fd),"exact-matched-payload-private-pipe");need(audit!=nil)
+  st,err:=audit.Stat();need(err==nil&&st.Mode()&os.ModeNamedPipe!=0)
+  // ModeNamedPipe alone also accepts named FIFOs. On the two supported
+  // targets require the OS anonymous-pipe identity, and the trusted local
+  // launcher independently creates/owns both ends and passes only its write FD.
+  switch runtime.GOOS {
+  case "linux":
+   link,err:=os.Readlink("/proc/self/fd/"+strconv.Itoa(fd));need(err==nil&&regexp.MustCompile(`^pipe:\[[0-9]+\]$`).MatchString(link))
+  case "darwin":
+   native,ok:=st.Sys().(*syscall.Stat_t);need(ok&&native.Dev==0&&native.Nlink==0)
+  default:need(false)
+  }
+  defer audit.Close()
+ }
  http.DefaultTransport=denyNetwork{};http.DefaultClient=&http.Client{Transport:denyNetwork{}}
  assetVerified()
  content:=fixtureInput();model:=fixtureModel;counterID:="cl100k_base";maxTokens:=512
@@ -123,13 +147,25 @@ func run() Result {
   texts=append(texts,cut)
  }
  result:=Result{Kind:"public_vendor_synthetic_default_candidate",SourceSHA:sha(content),Chunks:len(docs),HistoricalVerified:false}
+ var matched []byte;matches:=0
  for i:=0;i<len(texts);i+=16 {
   end:=i+16;if end>len(texts) {end=len(texts)}
   input:=make([]string,0,end-i)
   for _,x:=range texts[i:end] {input=append(input,counter.TrimToLimit(x,limiter.Limit(maxTokens)))}
-  result.Batches=append(result.Batches,Batch{SHA:payloadHash(model,input),Count:len(input)})
+  digest:=payloadHash(model,input)
+  result.Batches=append(result.Batches,Batch{SHA:digest,Count:len(input)})
+  if audit!=nil&&digest==target&&len(input)==16 {
+   matches++;matched=payloadBytes(model,input);need(len(matched)<=768000&&sha(matched)==target)
+  }
  }
  if synthetic {need(len(result.Batches)>0&&result.Batches[0].Count==16)} else {result.Kind="local_candidate_not_historical"}
+ if audit!=nil {
+  // Only the single exact target digest/count may cross the inherited anonymous
+  // pipe. No source text is printed, written to a regular file or returned on
+  // stdout. The local owner must independently enforce network/file-write denial.
+  need(matches==1&&len(matched)>0)
+  n,err:=audit.Write(matched);need(err==nil&&n==len(matched))
+ }
  return result
 }
 func main(){
