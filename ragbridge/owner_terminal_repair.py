@@ -127,14 +127,32 @@ def _dispatched(j):
     _need(j.maybe('terminal_repair_not_sent') is None and transport['value']=={'send_sha':send['sha']} and dispatch['value']=={'send_sha':send['sha'],'transport_sha':transport['sha'],'minimum_budget':p.minimum_budget})
     return o,g,a,dispatch
 
-def _completion(j,completed):
+def _outcome(j,completed,*,status):
     o,g,a,dispatch=_dispatched(j)
-    keys={'identity','principal_sha','document','task','previous_log','previous_event','previous_event_sha','current_log','current_event','current_event_sha','run_count','source_sha','status','chunks','index_rows','queue_empty','proof_sha'}
+    keys={'identity','readback_identity','principal_sha','document','task','previous_log','previous_event','previous_event_sha','current_log','current_event','current_event_sha','run_count','source_sha','status','chunks','index_rows','queue_empty','proof_sha'}
     _need(type(completed)is dict and set(completed)==keys)
-    c=completed;historical=terminal_retry_quarantine_receipt(j)['value']['failure']
+    c=completed;_need(_hex(c['readback_identity'],64));historical=terminal_retry_quarantine_receipt(j)['value']['failure']
     _need(c['current_log'] not in (historical['previous_log'],historical['current_log']) and c['current_event_sha'] not in (historical['previous_event_sha'],historical['current_event_sha']))
-    _need((c['identity'],c['principal_sha'],c['document'],c['task'],c['previous_log'],c['previous_event'],c['previous_event_sha'],c['source_sha'])==(o.identity,o.principal_sha,o.document,o.task,o.prior_log,o.prior_event,o.prior_event_sha,o.source_sha) and type(c['previous_event'])is int and type(c['current_event'])is int and c['current_event']>o.prior_event and _hex(c['current_event_sha'],64) and _hex(c['current_log'],32) and c['current_log']!=o.prior_log and type(c['run_count'])is int and c['run_count']==o.prior_run+1 and c['status']=='COMPLETED' and type(c['chunks'])is int and c['chunks']>0 and type(c['index_rows'])is int and c['index_rows']>0 and c['queue_empty'] is True and _hex(c['proof_sha'],64))
+    _need((c['identity'],c['principal_sha'],c['document'],c['task'],c['previous_log'],c['previous_event'],c['previous_event_sha'],c['source_sha'])==(o.identity,o.principal_sha,o.document,o.task,o.prior_log,o.prior_event,o.prior_event_sha,o.source_sha) and type(c['previous_event'])is int and type(c['current_event'])is int and c['current_event']>o.prior_event and _hex(c['current_event_sha'],64) and _hex(c['current_log'],32) and c['current_log']!=o.prior_log and type(c['run_count'])is int and c['run_count']==o.prior_run+1 and c['status']==status and type(c['chunks'])is int and type(c['index_rows'])is int and ((status=='COMPLETED' and c['chunks']>0 and c['index_rows']>0) or (status=='FAILED' and c['chunks']==0 and c['index_rows']==0)) and c['queue_empty'] is True and _hex(c['proof_sha'],64))
     return {'native':c.copy(),'dispatch_sha':dispatch['sha'],'generation':o.generation,'predecessor_graph_sha':o.graph_sha}
+
+def _completion(j,completed):
+    _need(j.maybe('terminal_repair_failed') is None)
+    return _outcome(j,completed,status='COMPLETED')
+
+def record_repair_failed(j,failed,*,verify_native):
+    _need(j.maybe('terminal_repair_completed') is None and j.maybe('terminal_repair_promoted') is None)
+    v=_outcome(j,failed,status='FAILED');_need(verify_native(j.event,failed.copy())==failed['proof_sha'] and _outcome(j,failed,status='FAILED')==v)
+    prior=j.maybe('terminal_repair_failed')
+    if prior is None:j.record('terminal_repair_failed',v)
+    else:_need(prior['value']==v)
+    return repair_failed_receipt(j)
+
+def repair_failed_receipt(j):
+    _need(j.maybe('terminal_repair_completed') is None and j.maybe('terminal_repair_promoted') is None)
+    r=j.read('terminal_repair_failed');v=r['value']
+    _need(v==_outcome(j,v['native'],status='FAILED'))
+    return r
 
 def record_repair_completed(j,completed,*,verify_native):
     v=_completion(j,completed);_need(verify_native(j.event,completed.copy())==completed['proof_sha'] and _completion(j,completed)==v)

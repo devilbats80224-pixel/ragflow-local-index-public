@@ -172,7 +172,7 @@ class EventJournal:
             raise ValueError('journal directory')
         self.root=root;self.event=event;self.identity=(info.st_dev,info.st_ino)
     def _name(self,phase):
-        if phase not in ('upload_intent','parse_intent','native_observation','citation','no_effect','complete','hold','upload_permit','parse_permit','recovery_upload_permit','upload_send_intent','parse_send_intent','recovery_upload_send_intent','upload_not_sent','parse_not_sent','recovery_upload_not_sent','upload_issued','parse_issued','recovery_upload_issued','recovery_upload_intent','upload_observation','upload_dispatch_claim','parse_dispatch_claim','recovery_upload_dispatch_claim','upload_native_dispatch','parse_native_dispatch','recovery_upload_native_dispatch','event_identity','reuse_authority','parse_retry_issued','parse_retry_permit','parse_retry_intent','parse_retry_dispatch_claim','parse_retry_send_intent','parse_retry_transport_claim','parse_retry_native_dispatch','parse_retry_not_sent','parse_retry_completed','parse_retry_quarantined','cross_boot_not_sent','terminal_repair_issued','terminal_repair_permit','terminal_repair_intent','terminal_repair_claim','terminal_repair_send','terminal_repair_transport','terminal_repair_dispatch','terminal_repair_not_sent','terminal_repair_completed','terminal_repair_promoted'):
+        if phase not in ('upload_intent','parse_intent','native_observation','citation','no_effect','complete','hold','upload_permit','parse_permit','recovery_upload_permit','upload_send_intent','parse_send_intent','recovery_upload_send_intent','upload_not_sent','parse_not_sent','recovery_upload_not_sent','upload_issued','parse_issued','recovery_upload_issued','recovery_upload_intent','upload_observation','upload_dispatch_claim','parse_dispatch_claim','recovery_upload_dispatch_claim','upload_native_dispatch','parse_native_dispatch','recovery_upload_native_dispatch','event_identity','reuse_authority','parse_retry_issued','parse_retry_permit','parse_retry_intent','parse_retry_dispatch_claim','parse_retry_send_intent','parse_retry_transport_claim','parse_retry_native_dispatch','parse_retry_not_sent','parse_retry_completed','parse_retry_quarantined','cross_boot_not_sent','terminal_repair_issued','terminal_repair_permit','terminal_repair_intent','terminal_repair_claim','terminal_repair_send','terminal_repair_transport','terminal_repair_dispatch','terminal_repair_not_sent','terminal_repair_completed','terminal_repair_promoted','terminal_repair_failed'):
             raise ValueError('journal phase')
         return self.event.key+'-'+phase+'.json'
     def _directory(self):
@@ -407,6 +407,73 @@ class StepCoordinator:
             if isinstance(result,dict) and result.get('status','').startswith('hold'):
                 self._held=True;self._held_event=event.key if type(event) is Event else None;self._held_graph=held_graph
             return result
+        finally:self._lock.release()
+
+    def terminal_repair_step(self,event,journal,*,observe_graph,verify_quarantine,start,readback,verify_promotion,verify_failure,disarm,record):
+        """One exact terminal-path repair under the ordinary-priority lock.
+        No generic quarantine reset; after issuance only read-only reconciliation.
+        The caller independently authenticates current owner/native/graph.
+        """
+        hold={'status':'hold_terminal_repair','native_writes':0,'no_retry':True}
+        if type(event)is not Event or type(journal)is not EventJournal or journal.event!=event or not all(callable(f) for f in (observe_graph,verify_quarantine,start,readback,verify_promotion,verify_failure,disarm,record)):return hold
+        with self._state:
+            if self._ordinary_waiters or not self._lock.acquire(blocking=False):return {'status':'busy_owner_item','native_writes':0}
+        starting=False
+        try:
+            if self._held:return hold
+            from .owner_failed_parse_retry import terminal_retry_quarantine_receipt
+            from .owner_terminal_repair import _graph,_issued,_dispatched,RepairPermit,_promotion,repair_failed_receipt
+            q=terminal_retry_quarantine_receipt(journal)
+            graph,generation=observe_graph()
+            issued=journal.maybe('terminal_repair_issued')
+            promoted=journal.maybe('terminal_repair_promoted')
+            if promoted is not None:
+                v=promoted['value']
+                if v!=_promotion(journal,v['proof']) or graph!=v['graph'] or generation!=v['proof']['next_generation'] or verify_promotion(event,promoted,graph,generation)!=promoted['sha'] or journal.read('terminal_repair_promoted')!=promoted or observe_graph()!=(graph,generation):return hold
+                self._quarantined_paths.discard(event.path)
+                return {'status':'verified_terminal_repair','native_writes':0,'graph':v['proof']['graph_sha']}
+            g=_graph(graph,event)
+            if journal.maybe('terminal_repair_failed') is not None:
+                failed=repair_failed_receipt(journal);v=failed['value']
+                # Later distinct sources may have advanced the current graph.
+                # Retain the exact failed target's old active row and require
+                # independent current graph/native/log verification.
+                if not _hex(generation,HEX64) or verify_failure(event,failed,g,generation)!=failed['sha'] or repair_failed_receipt(journal)!=failed or observe_graph()!=(graph,generation):return hold
+                self._quarantined_paths.add(event.path)
+                return {'status':'verified_terminal_repair_failed','native_writes':0,'no_retry':True}
+            if issued is None:
+                if event.path not in self._quarantined_paths or verify_quarantine(event,q,g,generation)!=q['sha'] or observe_graph()!=(graph,generation) or journal.maybe('terminal_repair_issued') is not None:return hold
+                starting=True
+                result=run_isolated(lambda:start(event,q),disarm=disarm,record=record,phase=lambda:'terminal_repair_start')
+                if type(result)is dict and result.get('status')=='native_operation_completed_readback_pending' and type(result.get('native_writes'))is int and result['native_writes']==1:
+                    o,prior,_,_=_dispatched(journal)
+                    if prior==g and o.generation==generation and o.quarantine_sha==q['sha'] and observe_graph()==(graph,generation):
+                        return {'status':'native_operation_completed_readback_pending','native_writes':1}
+                # A writer callback may never claim verified completion. If
+                # native dispatch was durably attempted, actual effect is
+                # unknown until the independent readback path.
+                return hold|{'native_writes':None if journal.maybe('terminal_repair_dispatch') is not None else 0}
+            p=RepairPermit(**issued['value']['permit']);_,o,prior,_=_issued(journal,p)
+            if prior!=g or o.generation!=generation or journal.maybe('terminal_repair_not_sent') is not None or journal.maybe('terminal_repair_dispatch') is None:return hold
+            result=readback(event,q)
+            if type(result)is dict and result.get('status')=='verified_terminal_repair_failed' and type(result.get('native_writes'))is int and result['native_writes']==0:
+                failed=repair_failed_receipt(journal);v=failed['value']
+                if v['predecessor_graph_sha']!=o.graph_sha or v['generation']!=generation or observe_graph()!=(graph,generation) or verify_failure(event,failed,g,generation)!=failed['sha'] or repair_failed_receipt(journal)!=failed:return hold
+                self._quarantined_paths.add(event.path)
+                return {'status':'verified_terminal_repair_failed','native_writes':0,'no_retry':True}
+            if type(result)is not dict or type(result.get('native_writes'))is not int or result['native_writes']!=0:return hold
+            if result.get('status')=='await_native_parse':return {'status':'await_native_parse','native_writes':0}
+            if result.get('status')!='verified_terminal_repair':return hold
+            promoted=journal.read('terminal_repair_promoted');v=promoted['value'];current,next_generation=observe_graph()
+            if v!=_promotion(journal,v['proof']) or current!=v['graph'] or next_generation!=v['proof']['next_generation'] or verify_promotion(event,promoted,current,next_generation)!=promoted['sha'] or journal.read('terminal_repair_promoted')!=promoted or observe_graph()!=(current,next_generation):return hold
+            self._quarantined_paths.discard(event.path)
+            return {'status':'verified_terminal_repair','native_writes':0,'graph':v['proof']['graph_sha']}
+        except (AssertionError,ValueError,OSError,RuntimeError,TypeError,KeyError,TimeoutError):
+            if starting:
+                try:attempted=journal.maybe('terminal_repair_dispatch') is not None
+                except (AssertionError,ValueError,OSError,RuntimeError,TypeError,KeyError):attempted=True
+                if attempted:return hold|{'native_writes':None}
+            return hold
         finally:self._lock.release()
 
     def held_for(self,event):

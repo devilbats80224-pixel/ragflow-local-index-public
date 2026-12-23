@@ -3,7 +3,7 @@ import unittest
 from dataclasses import replace
 import test_owner_failed_parse_retry as f
 from ragbridge.owner_failed_parse_retry import record_terminal_retry_failure,_digest
-from ragbridge.owner_terminal_repair import RepairObservation,RepairAuthority,issue_repair,prepare_repair,repair_request,final_repair_guard,record_repair_completed,promote_repair,reconstruct_repair
+from ragbridge.owner_terminal_repair import RepairObservation,RepairAuthority,issue_repair,prepare_repair,repair_request,final_repair_guard,record_repair_completed,record_repair_failed,repair_failed_receipt,promote_repair,reconstruct_repair
 
 class RepairTests(unittest.TestCase):
     def setUp(self):
@@ -29,7 +29,7 @@ class RepairTests(unittest.TestCase):
     def prepare(self,p):return prepare_repair(self.j,p,observe=self.observe,verify_native=self.vn,verify_graph=self.vg,verify_authority=self.va,now=self.now)
     def guard(self,p,m):return final_repair_guard(self.j,p,marker=m,observe=self.observe,verify_native=self.vn,verify_graph=self.vg,verify_authority=self.va,now=self.now)
     def completed(self):
-        return {'identity':f.I,'principal_sha':'9'*64,'document':f.NEW,'task':f.TASK,'previous_log':f.NEWLOG,'previous_event':99,'previous_event_sha':'8'*64,'current_log':'5'*32,'current_event':100,'current_event_sha':'4'*64,'run_count':3,'source_sha':f.B,'status':'COMPLETED','chunks':4,'index_rows':4,'queue_empty':True,'proof_sha':'6'*64}
+        return {'identity':f.I,'readback_identity':f.I,'principal_sha':'9'*64,'document':f.NEW,'task':f.TASK,'previous_log':f.NEWLOG,'previous_event':99,'previous_event_sha':'8'*64,'current_log':'5'*32,'current_event':100,'current_event_sha':'4'*64,'run_count':3,'source_sha':f.B,'status':'COMPLETED','chunks':4,'index_rows':4,'queue_empty':True,'proof_sha':'6'*64}
     def test_single_repair_no_delete_upload_and_cold_promotion(self):
         p=self.issue();m=self.prepare(p)
         self.assertEqual(repair_request(self.j,p),('/api/v1/datasets/'+f.D+'/documents/parse',{'document_ids':[f.NEW]}))
@@ -76,3 +76,85 @@ class RepairTests(unittest.TestCase):
         self.clock[0]=10;m=self.prepare(p);self.clock[0]=-1000
         self.assertFalse(self.guard(p,m))
         self.assertIsNone(self.j.maybe('terminal_repair_dispatch'))
+
+    def test_coordinator_quarantine_single_start_then_readback_and_release(self):
+        from ragbridge.owner_event_lifecycle import StepCoordinator
+        c=StepCoordinator();calls=[];current=[self.graph,self.obs.generation]
+        self.assertEqual(c.adopt_verified_terminal_quarantine(self.e,self.j,self.graph,verify_terminal=lambda e,r:r['sha'],verify_graph=lambda *_:True)['status'],'verified_inactive_terminal_failure')
+        def start(e,q):
+            calls.append('start');p=self.issue();m=self.prepare(p);self.assertTrue(self.guard(p,m))
+            return {'status':'native_operation_completed_readback_pending','native_writes':1}
+        def readback(e,q):
+            calls.append('readback');record_repair_completed(self.j,self.completed(),verify_native=self.vn)
+            target=self.graph|{self.e.path:{'id':f.NEW,'sha256':f.B}}
+            next_gen=_digest({'previous':self.obs.generation,'event':self.e.key})
+            proof={'generation':self.obs.generation,'next_generation':next_gen,'predecessor_graph_sha':_digest(self.graph),'graph_sha':_digest(target),'citation_sha':'1'*64,'archive_sha':'2'*64,'proof_sha':'3'*64}
+            promote_repair(self.j,proof,verify_native=self.vn,verify_graph_citation_archive=lambda *_:'3'*64);current[:]=[target,next_gen]
+            return {'status':'verified_terminal_repair','native_writes':0}
+        def run(coordinator=c,verify=lambda e,r,g,n:r['sha']):
+            return coordinator.terminal_repair_step(self.e,self.j,observe_graph=lambda:tuple(current),verify_quarantine=lambda e,r,g,n:r['sha'],start=start,readback=readback,verify_promotion=verify,verify_failure=lambda *_:None,disarm=lambda:None,record=lambda *_:None)
+        self.assertEqual(c.ordinary(lambda:run())['status'],'busy_owner_item')
+        self.assertEqual(run()['status'],'native_operation_completed_readback_pending')
+        self.assertEqual(run(verify=lambda *_:None)['status'],'hold_terminal_repair')
+        self.assertEqual(calls,['start','readback'])
+        self.assertEqual(run()['status'],'verified_terminal_repair')
+        self.assertEqual(run(StepCoordinator())['status'],'verified_terminal_repair')
+        self.assertEqual(calls,['start','readback'])
+    def test_third_failed_is_immutable_and_no_fourth_distinct_other_graph(self):
+        from ragbridge.owner_event_lifecycle import StepCoordinator
+        c=StepCoordinator()
+        self.assertEqual(c.adopt_verified_terminal_quarantine(self.e,self.j,self.graph,verify_terminal=lambda e,r:r['sha'],verify_graph=lambda *_:True)['status'],'verified_inactive_terminal_failure')
+        p=self.issue();m=self.prepare(p);self.assertTrue(self.guard(p,m))
+        failed=self.completed()|{'status':'FAILED','chunks':0,'index_rows':0}
+        receipt=record_repair_failed(self.j,failed,verify_native=self.vn)
+        self.assertEqual(receipt,repair_failed_receipt(self.j))
+        with self.assertRaises(ValueError):self.issue()
+        with self.assertRaises(ValueError):record_repair_completed(self.j,self.completed(),verify_native=self.vn)
+        graph=self.graph|{'f1.md':{'id':'e'*32,'sha256':'4'*64}}
+        def never(*_):self.fail('native start/readback replay')
+        out=c.terminal_repair_step(self.e,self.j,observe_graph=lambda:(graph,'7'*64),verify_quarantine=never,start=never,readback=never,verify_promotion=never,verify_failure=lambda e,r,g,n:r['sha'],disarm=lambda:None,record=lambda *_:None)
+        self.assertEqual(out['status'],'verified_terminal_repair_failed')
+        self.assertEqual(self.j.read('parse_retry_quarantined'),self.q)
+
+    def test_first_start_cannot_claim_verified_without_durable_chain(self):
+        from ragbridge.owner_event_lifecycle import StepCoordinator
+        c=StepCoordinator()
+        self.assertEqual(c.adopt_verified_terminal_quarantine(self.e,self.j,self.graph,verify_terminal=lambda e,r:r['sha'],verify_graph=lambda *_:True)['status'],'verified_inactive_terminal_failure')
+        def run(status,writes):
+            return c.terminal_repair_step(self.e,self.j,observe_graph=lambda:(self.graph,self.obs.generation),verify_quarantine=lambda e,r,g,n:r['sha'],start=lambda *_:{'status':status,'native_writes':writes},readback=lambda *_:None,verify_promotion=lambda *_:None,verify_failure=lambda *_:None,disarm=lambda:None,record=lambda *_:None)
+        for status,writes in [('verified_terminal_repair',0),('verified_terminal_repair_failed',0),('native_operation_completed_readback_pending',1),('native_operation_completed_readback_pending',True),('arbitrary_success',0)]:
+            self.assertEqual(run(status,writes)['status'],'hold_terminal_repair')
+            self.assertIsNone(self.j.maybe('terminal_repair_issued'))
+
+    def test_lost_ack_reboot_readback_same_principal_distinct_identity(self):
+        p=self.issue();m=self.prepare(p);self.assertTrue(self.guard(p,m))
+        actual=self.completed()|{'readback_identity':'a'*64}
+        def verify(e,c):
+            return c['proof_sha'] if e==self.e and c==actual else None
+        for changed in (actual|{'identity':'b'*64},actual|{'readback_identity':'b'*64},actual|{'principal_sha':'b'*64}):
+            with self.assertRaises(ValueError):record_repair_completed(self.j,changed,verify_native=verify)
+        r=record_repair_completed(self.j,actual,verify_native=verify)
+        self.assertEqual(r['value']['native']['identity'],f.I)
+        self.assertEqual(r['value']['native']['readback_identity'],'a'*64)
+        self.assertFalse(self.guard(p,m))
+
+    def test_disarm_after_dispatch_fault_reports_unknown_without_resend(self):
+        from ragbridge.owner_event_lifecycle import StepCoordinator
+        c=StepCoordinator()
+        self.assertEqual(c.adopt_verified_terminal_quarantine(self.e,self.j,self.graph,verify_terminal=lambda e,r:r['sha'],verify_graph=lambda *_:True)['status'],'verified_inactive_terminal_failure')
+        def start(*_):
+            p=self.issue();m=self.prepare(p);self.assertTrue(self.guard(p,m))
+            return {'status':'native_operation_completed_readback_pending','native_writes':1}
+        def fail():raise RuntimeError('synthetic disarm fault')
+        result=c.terminal_repair_step(self.e,self.j,observe_graph=lambda:(self.graph,self.obs.generation),verify_quarantine=lambda e,r,g,n:r['sha'],start=start,readback=lambda *_:None,verify_promotion=lambda *_:None,verify_failure=lambda *_:None,disarm=fail,record=lambda *_:None)
+        self.assertEqual(result['status'],'hold_terminal_repair')
+        self.assertIsNone(result['native_writes'])
+        self.assertIsNotNone(self.j.maybe('terminal_repair_dispatch'))
+
+    def test_boolean_readback_count_not_accepted(self):
+        from ragbridge.owner_event_lifecycle import StepCoordinator
+        c=StepCoordinator()
+        self.assertEqual(c.adopt_verified_terminal_quarantine(self.e,self.j,self.graph,verify_terminal=lambda e,r:r['sha'],verify_graph=lambda *_:True)['status'],'verified_inactive_terminal_failure')
+        p=self.issue();m=self.prepare(p);self.assertTrue(self.guard(p,m))
+        out=c.terminal_repair_step(self.e,self.j,observe_graph=lambda:(self.graph,self.obs.generation),verify_quarantine=lambda *_:None,start=lambda *_:self.fail('resend'),readback=lambda *_:{'status':'await_native_parse','native_writes':False},verify_promotion=lambda *_:None,verify_failure=lambda *_:None,disarm=lambda:None,record=lambda *_:None)
+        self.assertEqual(out['status'],'hold_terminal_repair')
