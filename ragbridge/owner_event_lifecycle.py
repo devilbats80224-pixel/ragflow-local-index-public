@@ -478,6 +478,30 @@ class StepCoordinator:
         except (AssertionError,TimeoutError,OSError,ValueError,RuntimeError,TypeError,KeyError,AttributeError):return hold
         finally:self._lock.release()
 
+    def adopt_verified_terminal_quarantine(self,event,journal,current_graph,*,verify_terminal,verify_graph):
+        """Fresh coordinator cold adoption of the existing immutable receipt.
+        Later independently completed distinct paths may change the graph;
+        the quarantined source's exact old active row must remain unchanged.
+        No record creation, replay, or native operation is performed.
+        """
+        hold={'status':'hold_ambiguous','native_writes':0,'no_retry':True}
+        with self._state:
+            if self._ordinary_waiters or not self._lock.acquire(blocking=False):return {'status':'busy_owner_item'}
+        try:
+            if self._held or type(event) is not Event or type(journal) is not EventJournal or journal.event!=event:return hold
+            from ragbridge.owner_failed_parse_retry import terminal_retry_quarantine_receipt
+            receipt=terminal_retry_quarantine_receipt(journal);f=receipt['value']['failure']
+            if type(current_graph) is not dict or len(current_graph)!=22 or set(current_graph)!=set(receipt['value']['predecessor_graph']) or current_graph.get(event.path)!={'id':event.old_id,'sha256':event.old_sha}:return hold
+            if not all(type(k) is str and type(v) is dict and set(v)=={'id','sha256'} and _hex(v['id'],HEX32) and _hex(v['sha256'],HEX64) for k,v in current_graph.items()):return hold
+            ids={v['id'] for v in current_graph.values()}
+            if len(ids)!=22 or f['document'] in ids:return hold
+            graph=json.loads(json.dumps(current_graph,sort_keys=True))
+            if verify_terminal(event,receipt)!=receipt['sha'] or verify_graph(event,json.loads(json.dumps(graph))) is not True or current_graph!=graph or terminal_retry_quarantine_receipt(journal)!=receipt:return hold
+            self._quarantined_paths.add(event.path)
+            return {'status':'verified_inactive_terminal_failure','native_writes':0,'no_retry':True,'graph':hashlib.sha256(json.dumps(graph,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest(),'quarantine_sha':receipt['sha']}
+        except (AssertionError,TimeoutError,OSError,ValueError,RuntimeError,TypeError,KeyError,AttributeError):return hold
+        finally:self._lock.release()
+
 class OwnerRequestRouter:
     """Adapt existing reader callback; same socket, one admitted owner job.
     Admission is a separate authenticated durable callback. No automatic grant.

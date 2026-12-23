@@ -165,6 +165,18 @@ class Test(unittest.TestCase):
         self.assertEqual(calls,['distinct']);self.assertFalse(self.guard(p,m))
         self.assertEqual(self.j.prior(),'parse_intent')
         self.assertEqual(c.ordinary(lambda:'reader available'),'reader available')
+        receipt=terminal_retry_quarantine_receipt(self.j)
+        # Restart after a distinct source completion: retained failed row
+        # remains inactive, other source legitimately changed independently.
+        current=graph|{'f0.md':{'id':'4'*32,'sha256':'c'*64}}
+        cold=StepCoordinator();callbacks=[]
+        self.assertEqual(cold.adopt_verified_terminal_quarantine(E,self.j,current,verify_terminal=lambda *_:'0'*64,verify_graph=lambda *_:True)['status'],'hold_ambiguous')
+        self.assertEqual(cold.adopt_verified_terminal_quarantine(E,self.j,current,verify_terminal=lambda e,r:r['sha'],verify_graph=lambda *_:False)['status'],'hold_ambiguous')
+        self.assertEqual(cold.adopt_verified_terminal_quarantine(E,self.j,current,verify_terminal=lambda e,r:r['sha'],verify_graph=lambda e,g:g==current)['status'],'verified_inactive_terminal_failure')
+        self.assertEqual(cold.item(lambda:callbacks.append('blocked'),event=E,predecessor_graph=current,disarm=lambda:None,record=lambda _:None,phase=lambda:'same quarantined path')['status'],'hold_ambiguous')
+        self.assertEqual(cold.item(lambda:callbacks.append('allowed') or {'status':'eligible'},event=Event(D,'f1.md',current['f1.md']['id'],current['f1.md']['sha256'],'c'*64),predecessor_graph=current,disarm=lambda:None,record=lambda _:None,phase=lambda:'distinct')['status'],'eligible')
+        self.assertEqual(callbacks,['allowed'])
+        self.assertEqual(terminal_retry_quarantine_receipt(self.j),receipt)
 
     def test_terminal_failure_refuses_unknown_or_changed_native(self):
         from ragbridge.owner_failed_parse_retry import record_terminal_retry_failure,terminal_retry_quarantine_receipt
