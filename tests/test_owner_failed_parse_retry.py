@@ -147,3 +147,60 @@ class Test(unittest.TestCase):
         old=self.j.root/self.j._name('upload_intent');x=json.loads(old.read_text());x['value']['permit_sha']='0'*64
         old.write_text(json.dumps(x,sort_keys=True,separators=(',',':'),ensure_ascii=False))
         with self.assertRaises(ValueError):retry_completion_receipt(self.j)
+
+    def test_terminal_failed_retry_isolated_without_native_replay(self):
+        from ragbridge.owner_event_lifecycle import StepCoordinator
+        from ragbridge.owner_failed_parse_retry import record_terminal_retry_failure,terminal_retry_quarantine_receipt
+        p=self.issue();m=self.prepare(p);self.assertTrue(self.guard(p,m))
+        graph={E.path:{'id':OLD,'sha256':A}}|{f'f{i}.md':{'id':f'{i+20:032x}','sha256':f'{i+20:064x}'} for i in range(21)}
+        f={'dataset':D,'document':NEW,'source_sha':B,'task':TASK,'previous_log':LOG,'previous_run':1,'previous_event':98,'previous_event_sha':ERROR,'current_log':NEWLOG,'current_run':2,'current_event':99,'current_event_sha':'9'*64,'status':'FAILED','chunks':0,'index_rows':0,'queue_empty':True,'terminal':True,'principal_sha':'a'*64,'proof_sha':'b'*64}
+        c=StepCoordinator();calls=[]
+        c.item(lambda:{'status':'hold_ambiguous'},event=E,predecessor_graph=graph,disarm=lambda:None,record=lambda _:None,phase=lambda:'parse_retry')
+        def terminal():return record_terminal_retry_failure(self.j,f,graph,verify_native=lambda e,z:f['proof_sha'],verify_graph=lambda e,g: g==graph)
+        self.assertEqual(c.isolate_terminal_failed_retry(E,self.j,record_terminal=terminal,verify_terminal=lambda e,z:z['sha'],verify_graph=lambda e,g:g==graph)['status'],'verified_inactive_terminal_failure')
+        self.assertFalse(c.held_for(E));self.assertIsNone(self.j.maybe('complete'))
+        self.assertEqual(terminal_retry_quarantine_receipt(self.j)['value']['failure'],f)
+        self.assertEqual(c.item(lambda:calls.append('distinct') or {'status':'eligible'},event=Event(D,'f0.md',graph['f0.md']['id'],graph['f0.md']['sha256'],'c'*64),predecessor_graph=graph,disarm=lambda:None,record=lambda _:None,phase=lambda:'next')['status'],'eligible')
+        self.assertEqual(c.item(lambda:calls.append('blocked'),event=E,predecessor_graph=graph,disarm=lambda:None,record=lambda _:None,phase=lambda:'no_replay')['status'],'hold_ambiguous')
+        self.assertEqual(calls,['distinct']);self.assertFalse(self.guard(p,m))
+        self.assertEqual(self.j.prior(),'parse_intent')
+        self.assertEqual(c.ordinary(lambda:'reader available'),'reader available')
+
+    def test_terminal_failure_refuses_unknown_or_changed_native(self):
+        from ragbridge.owner_failed_parse_retry import record_terminal_retry_failure,terminal_retry_quarantine_receipt
+        p=self.issue();m=self.prepare(p);self.assertTrue(self.guard(p,m))
+        graph={E.path:{'id':OLD,'sha256':A}}|{f'f{i}.md':{'id':f'{i+20:032x}','sha256':f'{i+20:064x}'} for i in range(21)}
+        f={'dataset':D,'document':NEW,'source_sha':B,'task':TASK,'previous_log':LOG,'previous_run':1,'previous_event':98,'previous_event_sha':ERROR,'current_log':NEWLOG,'current_run':2,'current_event':99,'current_event_sha':'9'*64,'status':'FAILED','chunks':0,'index_rows':0,'queue_empty':True,'terminal':True,'principal_sha':'a'*64,'proof_sha':'b'*64}
+        for k,v in [('dataset','f'*32),('document',OLD),('source_sha',A),('task',OLD),('previous_log',NEWLOG),('previous_event',1),('previous_event_sha',A),('current_log',LOG),('current_run',3),('status','RUNNING'),('chunks',1),('index_rows',1),('queue_empty',False),('terminal',False)]:
+            with self.assertRaises(ValueError):record_terminal_retry_failure(self.j,f|{k:v},graph,verify_native=lambda *_:f['proof_sha'],verify_graph=lambda *_:True)
+        for changed in (graph|{E.path:{'id':NEW,'sha256':B}},graph|{'f0.md':{'id':NEW,'sha256':B}}):
+            with self.assertRaises(ValueError):record_terminal_retry_failure(self.j,f,changed,verify_native=lambda *_:f['proof_sha'],verify_graph=lambda *_:True)
+        with self.assertRaises(ValueError):record_terminal_retry_failure(self.j,f,graph,verify_native=lambda *_:A,verify_graph=lambda *_:True)
+        self.assertIsNone(self.j.maybe('parse_retry_quarantined'))
+
+    def test_exact_physical_union_quarantine_is_inactive_and_cold_reconstructible(self):
+        from ragbridge.owner_failed_parse_retry import record_terminal_retry_failure,partition_terminal_physical
+        p=self.issue();m=self.prepare(p);self.assertTrue(self.guard(p,m))
+        graph={E.path:{'id':OLD,'sha256':A}}|{f'f{i}.md':{'id':f'{i+20:032x}','sha256':f'{i+20:064x}'} for i in range(21)}
+        f={'dataset':D,'document':NEW,'source_sha':B,'task':TASK,'previous_log':LOG,'previous_run':1,'previous_event':98,'previous_event_sha':ERROR,'current_log':NEWLOG,'current_run':2,'current_event':99,'current_event_sha':'9'*64,'status':'FAILED','chunks':0,'index_rows':0,'queue_empty':True,'terminal':True,'principal_sha':'a'*64,'proof_sha':'b'*64}
+        q=record_terminal_retry_failure(self.j,f,graph,verify_native=lambda *_:f['proof_sha'],verify_graph=lambda *_:True)
+        archive={v['id']:v['sha256'] for v in graph.values()}
+        next_event=Event(D,'f0.md',graph['f0.md']['id'],graph['f0.md']['sha256'],'c'*64)
+        next_doc='4'*32
+        bodies=archive|{NEW:B,next_doc:next_event.new_sha}
+        rows=[{'id':doc,'ingestion_status':'COMPLETED','chunk_count':2,'name':'archived'} for doc in archive]
+        failed={'id':NEW,'ingestion_status':'FAILED','chunk_count':0,'name':E.native_name};new={'id':next_doc,'ingestion_status':'UNSTART','chunk_count':0,'name':next_event.native_name}
+        nj=EventJournal(self.j.root,next_event)
+        def run(rows,event=None,read=lambda doc:bodies[doc],verify=lambda e,z:z['sha']):
+            return partition_terminal_physical(dataset=D,graph=graph,archive=archive,journals=(self.j,),rows=rows,source_sha=read,verify_terminal=verify,pending_event=event,pending_journal=nj if event==next_event else None)
+        cold=run(rows+[failed]);self.assertEqual(cold,{'quarantined':{NEW:B},'extra':()})
+        with self.assertRaises((ValueError,FileNotFoundError)):run(rows+[failed,new],next_event)
+        u=Observation(D,I,next_event.new_sha,next_event.old_sha,True,());np=nj.issue(observe=lambda:u,authorize=auth,now=lambda:10,max_seconds=300);nj.consume(np,u,11,verify_authority=verify)
+        send_boundary(np,nj,observe=lambda:u,now=lambda:12,min_budget=60,verify_authority=verify,send=lambda p,m:final_subprocess_guard(p,nj,marker=m,verify_live=lambda:True,now=lambda:12,min_budget=60))
+        self.assertEqual(run(rows+[failed,new],next_event)['extra'],(next_doc,))
+        self.assertEqual(run(rows+[failed,new],next_event)['quarantined'],{NEW:B})
+        for changed in (rows,rows+[failed|{'ingestion_status':'RUNNING'}],rows+[failed|{'chunk_count':1}],rows+[failed,new],rows+[failed,failed],rows+[failed,new|{'name':'foreign'}]):
+            with self.assertRaises(ValueError):run(changed)
+        with self.assertRaises(ValueError):run(rows+[failed],read=lambda doc:A if doc==NEW else bodies[doc])
+        with self.assertRaises(ValueError):run(rows+[failed],verify=lambda *_:'0'*64)
+        with self.assertRaises(ValueError):run(rows+[failed],E)

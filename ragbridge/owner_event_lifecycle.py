@@ -149,7 +149,7 @@ class EventJournal:
             raise ValueError('journal directory')
         self.root=root;self.event=event;self.identity=(info.st_dev,info.st_ino)
     def _name(self,phase):
-        if phase not in ('upload_intent','parse_intent','native_observation','citation','no_effect','complete','hold','upload_permit','parse_permit','recovery_upload_permit','upload_send_intent','parse_send_intent','recovery_upload_send_intent','upload_not_sent','parse_not_sent','recovery_upload_not_sent','upload_issued','parse_issued','recovery_upload_issued','recovery_upload_intent','upload_observation','upload_dispatch_claim','parse_dispatch_claim','recovery_upload_dispatch_claim','upload_native_dispatch','parse_native_dispatch','recovery_upload_native_dispatch','event_identity','reuse_authority','parse_retry_issued','parse_retry_permit','parse_retry_intent','parse_retry_dispatch_claim','parse_retry_send_intent','parse_retry_transport_claim','parse_retry_native_dispatch','parse_retry_not_sent','parse_retry_completed'):
+        if phase not in ('upload_intent','parse_intent','native_observation','citation','no_effect','complete','hold','upload_permit','parse_permit','recovery_upload_permit','upload_send_intent','parse_send_intent','recovery_upload_send_intent','upload_not_sent','parse_not_sent','recovery_upload_not_sent','upload_issued','parse_issued','recovery_upload_issued','recovery_upload_intent','upload_observation','upload_dispatch_claim','parse_dispatch_claim','recovery_upload_dispatch_claim','upload_native_dispatch','parse_native_dispatch','recovery_upload_native_dispatch','event_identity','reuse_authority','parse_retry_issued','parse_retry_permit','parse_retry_intent','parse_retry_dispatch_claim','parse_retry_send_intent','parse_retry_transport_claim','parse_retry_native_dispatch','parse_retry_not_sent','parse_retry_completed','parse_retry_quarantined'):
             raise ValueError('journal phase')
         return self.event.key+'-'+phase+'.json'
     def _directory(self):
@@ -304,7 +304,7 @@ class StepCoordinator:
     """
     def __init__(self):
         from threading import Lock
-        self._lock=Lock();self._state=Lock();self._ordinary_waiters=0;self._held=False;self._held_event=None;self._held_graph=None
+        self._lock=Lock();self._state=Lock();self._ordinary_waiters=0;self._held=False;self._held_event=None;self._held_graph=None;self._quarantined_paths=set()
     def ordinary(self,query,*,wait=0):
         if not isinstance(wait,(int,float)) or not 0<=wait<=10:raise ValueError('ordinary wait')
         with self._state:self._ordinary_waiters+=1
@@ -324,7 +324,7 @@ class StepCoordinator:
         with self._state:
             if self._ordinary_waiters or not self._lock.acquire(blocking=False):return {'status':'busy_owner_item'}
         try:
-            if self._held:return {'status':'hold_ambiguous','no_retry':True}
+            if self._held or (type(event) is Event and event.path in self._quarantined_paths):return {'status':'hold_ambiguous','no_retry':True}
             try:result=run_isolated(attempt,disarm=disarm,record=record,phase=phase)
             except BaseException:
                 self._held=True;self._held_event=event.key if type(event) is Event else None;self._held_graph=held_graph
@@ -455,6 +455,26 @@ class StepCoordinator:
             if verify_complete(event,result,receipt)!=result['graph']:return hold
             self._held=False;self._held_event=None;self._held_graph=None
             return result
+        except (AssertionError,TimeoutError,OSError,ValueError,RuntimeError,TypeError,KeyError,AttributeError):return hold
+        finally:self._lock.release()
+
+    def isolate_terminal_failed_retry(self,event,journal,*,record_terminal,verify_terminal,verify_graph):
+        """Release one held event only into independently verified inactive quarantine.
+
+        Never admits that path again in this coordinator; no native action.
+        Other independent paths may proceed only through normal native gates.
+        """
+        hold={'status':'hold_ambiguous','native_writes':0,'no_retry':True}
+        with self._state:
+            if self._ordinary_waiters or not self._lock.acquire(blocking=False):return {'status':'busy_owner_item'}
+        try:
+            if type(event) is not Event or type(journal) is not EventJournal or journal.event!=event or not self._held or self._held_event!=event.key or self._held_graph is None:return hold
+            g=self._held_graph
+            from ragbridge.owner_failed_parse_retry import terminal_retry_quarantine_receipt
+            receipt=record_terminal()
+            if receipt!=terminal_retry_quarantine_receipt(journal) or receipt['value']['predecessor_graph']!=g or verify_terminal(event,receipt)!=receipt['sha'] or verify_graph(event,json.loads(json.dumps(g))) is not True:return hold
+            self._quarantined_paths.add(event.path);self._held=False;self._held_event=None;self._held_graph=None
+            return {'status':'verified_inactive_terminal_failure','native_writes':0,'no_retry':True,'graph':receipt['value']['predecessor_graph_sha'],'quarantine_sha':receipt['sha']}
         except (AssertionError,TimeoutError,OSError,ValueError,RuntimeError,TypeError,KeyError,AttributeError):return hold
         finally:self._lock.release()
 

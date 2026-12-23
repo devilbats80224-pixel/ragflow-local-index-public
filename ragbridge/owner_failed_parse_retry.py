@@ -151,8 +151,8 @@ def final_retry_guard(p,j,*,marker,observe,verify_native,verify_authority,now):
     if remaining<p.minimum_budget:return held('insufficient_budget',remaining,dispatch)
     return True
 
-def _completion_value(j,*,task,previous_log,current_log,run_count,status,chunks,source_sha,proof_sha):
-    """Pure structural validation; independent native proof is separate."""
+def _retry_chain(j):
+    """Pure full original and retry ancestry, no completion inference."""
     issued=j.read('parse_retry_issued');p=RetryPermit(**issued['value']['permit']);_issued(p,j)
     send=j.read('parse_retry_send_intent');dispatch=j.read('parse_retry_native_dispatch')
     permit=j.read('parse_retry_permit');intent=j.read('parse_retry_intent');claim=j.read('parse_retry_dispatch_claim');transport=j.read('parse_retry_transport_claim')
@@ -164,8 +164,12 @@ def _completion_value(j,*,task,previous_log,current_log,run_count,status,chunks,
           transport['value']=={'send_intent_sha':send['sha'],'dispatch_claim':claim['sha']} and
           dispatch['value']=={'send_intent_sha':send['sha'],'permit_sha':permit['sha'],'intent_sha':intent['sha'],'prior_dispatch':obs.prior_dispatch,'minimum_budget':p.minimum_budget,'transport_claim':transport['sha']} and
           j.read('parse_native_dispatch')['sha']==obs.prior_dispatch)
-    _need(j.maybe('parse_retry_not_sent') is None and dispatch['value']['send_intent_sha']==send['sha'] and
-          task==p.task and previous_log==p.prior_log and _hex(current_log,32) and current_log!=previous_log and type(run_count) is int and run_count==p.prior_run+1 and status=='COMPLETED' and type(chunks) is int and chunks>0 and source_sha==j.event.new_sha and _hex(proof_sha,64))
+    _need(j.maybe('parse_retry_not_sent') is None and dispatch['value']['send_intent_sha']==send['sha'])
+    return p,obs,send,dispatch
+
+def _completion_value(j,*,task,previous_log,current_log,run_count,status,chunks,source_sha,proof_sha):
+    p,obs,send,dispatch=_retry_chain(j)
+    _need(j.maybe('parse_retry_quarantined') is None and task==p.task and previous_log==p.prior_log and _hex(current_log,32) and current_log!=previous_log and type(run_count) is int and run_count==p.prior_run+1 and status=='COMPLETED' and type(chunks) is int and chunks>0 and source_sha==j.event.new_sha and _hex(proof_sha,64))
     result={'task':task,'document':p.document,'previous_log':previous_log,'current_log':current_log,'run_count':run_count,'status':status,'chunks':chunks,'source_sha':source_sha,'proof_sha':proof_sha,'send_intent_sha':send['sha'],'native_dispatch_sha':dispatch['sha']}
     return result
 
@@ -183,3 +187,70 @@ def retry_completion_receipt(j):
     expected=_completion_value(j,**{k:x[k] for k in ('task','previous_log','current_log','run_count','status','chunks','source_sha','proof_sha')})
     _need(x==expected)
     return receipt
+
+def _terminal_value(j,failure,graph):
+    """Retained failed bytes are not a verified archive or an active revision."""
+    p,old,send,dispatch=_retry_chain(j);e=j.event
+    _need(j.prior()=='parse_intent' and j.maybe('complete') is None and j.maybe('citation') is None and j.maybe('parse_retry_completed') is None)
+    keys={'dataset','document','source_sha','task','previous_log','previous_run','previous_event','previous_event_sha','current_log','current_run','current_event','current_event_sha','status','chunks','index_rows','queue_empty','terminal','principal_sha','proof_sha'}
+    _need(type(failure) is dict and set(failure)==keys)
+    f=failure
+    _need((f['dataset'],f['document'],f['source_sha'],f['task'],f['previous_log'],f['previous_run'],f['previous_event'],f['previous_event_sha'])==(e.dataset,p.document,e.new_sha,p.task,p.prior_log,p.prior_run,old.failed_event,old.failed_event_sha))
+    _need(type(f['previous_run']) is int and type(f['previous_event']) is int and type(f['current_run']) is int and f['current_run']==p.prior_run+1 and type(f['current_event']) is int and f['current_event']>old.failed_event and _hex(f['current_log'],32) and f['current_log']!=p.prior_log and all(_hex(f[k],64) for k in ('current_event_sha','principal_sha','proof_sha')))
+    _need(f['status']=='FAILED' and type(f['chunks']) is int and f['chunks']==0 and type(f['index_rows']) is int and f['index_rows']==0 and f['queue_empty'] is True and f['terminal'] is True)
+    _need(type(graph) is dict and len(graph)==22 and all(type(k) is str and type(v) is dict and set(v)=={'id','sha256'} and _hex(v['id'],32) and _hex(v['sha256'],64) for k,v in graph.items()) and graph.get(e.path)=={'id':e.old_id,'sha256':e.old_sha} and len({v['id'] for v in graph.values()})==22 and p.document not in {v['id'] for v in graph.values()})
+    return {'failure':f.copy(),'predecessor_graph':{k:v.copy() for k,v in graph.items()},'predecessor_graph_sha':_digest(graph),'send_intent_sha':send['sha'],'native_dispatch_sha':dispatch['sha']}
+
+def record_terminal_retry_failure(j,failure,graph,*,verify_native,verify_graph):
+    """Exclusive local evidence, no native write or new permit.
+
+    The independent verifier must read exact original and failed source bytes,
+    both native run logs and task, native indexed count, queue, and principal;
+    graph verifier must check every active source and actual citations.
+    """
+    v=_terminal_value(j,failure,graph)
+    _need(verify_native(j.event,failure.copy())==failure['proof_sha'] and verify_graph(j.event,{k:z.copy() for k,z in graph.items()}) is True)
+    _need(_terminal_value(j,failure,graph)==v and verify_native(j.event,failure.copy())==failure['proof_sha'])
+    prior=j.maybe('parse_retry_quarantined')
+    if prior is None:j.record('parse_retry_quarantined',v)
+    else:_need(prior['value']==v)
+    return terminal_retry_quarantine_receipt(j)
+
+def terminal_retry_quarantine_receipt(j):
+    """Structural reread only; actual native and active graph proof is separate."""
+    receipt=j.read('parse_retry_quarantined');v=receipt['value']
+    _need(v==_terminal_value(j,v['failure'],v['predecessor_graph']))
+    return receipt
+
+def partition_terminal_physical(*,dataset,graph,archive,journals,rows,source_sha,verify_terminal,pending_event=None,pending_journal=None):
+    """Exact cold/admission physical union: completed archive, verified inactive
+    terminal rows, and at most one distinct current event row. No mutation.
+    The provided terminal verifier is responsible for actual current same
+    principal, both run logs, native status/index/queue and immutable receipt.
+    """
+    _need(_hex(dataset,32) and type(graph) is dict and len(graph)==22 and type(archive) is dict and 22<=len(archive)<=400 and all(_hex(k,32) and _hex(v,64) for k,v in archive.items()))
+    _need(all(type(k) is str and type(v) is dict and set(v)=={'id','sha256'} and archive.get(v['id'])==v['sha256'] for k,v in graph.items()) and len({v['id'] for v in graph.values()})==22)
+    _need(type(rows) in (list,tuple) and len(rows)<=400 and all(type(r) is dict and _hex(r.get('id'),32) and type(r.get('chunk_count')) is int and r['chunk_count']>=0 for r in rows))
+    listing={r['id']:r for r in rows};_need(len(listing)==len(rows) and set(archive)<=set(listing))
+    _need(all(listing[doc]['ingestion_status']=='COMPLETED' and listing[doc]['chunk_count']>0 and source_sha(doc)==sha for doc,sha in archive.items()))
+    _need(type(journals) in (list,tuple) and len(journals)<=22 and all(type(j) is EventJournal and j.event.dataset==dataset for j in journals))
+    held={};paths=set();events=set()
+    for j in journals:
+        e=j.event;receipt=terminal_retry_quarantine_receipt(j);f=receipt['value']['failure'];doc=f['document']
+        _need(e.key not in events and e.path not in paths and e.path in graph and graph[e.path]=={'id':e.old_id,'sha256':e.old_sha} and doc not in archive and doc not in held and doc in listing)
+        row=listing[doc]
+        _need(row.get('name')==e.native_name and row['ingestion_status']=='FAILED' and row['chunk_count']==0 and source_sha(doc)==e.new_sha and verify_terminal(e,receipt)==receipt['sha'])
+        events.add(e.key);paths.add(e.path);held[doc]=e.new_sha
+    extra=set(listing)-set(archive)-set(held)
+    if pending_event is None:_need(not extra and pending_journal is None)
+    else:
+        _need(type(pending_event) is Event and pending_event.dataset==dataset and pending_event.path not in paths and pending_event.path in graph and graph[pending_event.path]=={'id':pending_event.old_id,'sha256':pending_event.old_sha} and len(extra)<=1)
+        if extra:
+            _need(type(pending_journal) is EventJournal and pending_journal.event==pending_event and pending_journal.read('event_identity')['value']==asdict(pending_event) and pending_journal.maybe('upload_not_sent') is None)
+            dispatch=pending_journal.read('upload_native_dispatch');sent=pending_journal.read('upload_send_intent');intent=pending_journal.read('upload_intent');issued=pending_journal.read('upload_issued');permit=pending_journal.read('upload_permit');claim=pending_journal.read('upload_dispatch_claim')
+            ip=permit['value']['permit'];_need(ip==issued['value']['permit'] and ip['event_key']==pending_event.key and ip['operation']=='upload' and ip['native_id'] is None and permit['value']['issued_sha']==issued['sha']==intent['value']['issued_sha'] and intent['value']['permit_sha']==permit['sha']==sent['value']['permit_sha']==dispatch['value']['permit_sha']==claim['value']['permit_sha'] and intent['sha']==sent['value']['intent_sha']==dispatch['value']['intent_sha']==claim['value']['intent_sha'] and dispatch['value']['send_intent_sha']==sent['sha'] and sent['value']['dispatch_claim']==claim['sha'] and dispatch['value']['minimum_budget']==sent['value']['minimum_budget'])
+            known=pending_journal.maybe('upload_observation')
+            for doc in extra:
+                row=listing[doc];_need(row.get('name')==pending_event.native_name and source_sha(doc)==pending_event.new_sha and row['ingestion_status'] in ('UNSTART','RUNNING','COMPLETED','FAILED') and (known is None or (known['value']['native_id'],known['value']['source_sha'])==(doc,pending_event.new_sha)))
+        elif pending_journal is not None:_need(type(pending_journal) is EventJournal and pending_journal.event==pending_event)
+    return {'quarantined':held,'extra':tuple(sorted(extra))}
