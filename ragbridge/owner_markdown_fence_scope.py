@@ -65,12 +65,66 @@ def _body_views(raw,matches):
         return b'\n'.join(x for x in chunks if x).decode('utf-8')
     return view(True),view(False)
 
+def _inline_block_view(segment):
+    # Only plain top-level Markdown lines. Preserve literal content inside
+    # code, unmatched/escaped/multi-tick delimiters, containers and headings.
+    # Stock walkLeaf(ast.Code) emits its Literal, not the enclosing ticks.
+    lines=_normalized_lines(segment).split(b'\n')
+    out=[];protected=[];pending=None;inline_ambiguous=False;container=False
+    for i,line in enumerate(lines):
+        fence=_OPEN.fullmatch(line)
+        if pending is not None:
+            out.append(line);protected.append(True)
+            if fence and fence[1][:1]==pending[:1] and len(fence[1])>=len(pending) and not fence[2].strip():
+                pending=None
+            continue
+        if fence:
+            pending=fence[1];out.append(line);protected.append(True);continue
+        ticks=line.count(b'`')
+        if inline_ambiguous or ticks%2:
+            inline_ambiguous=inline_ambiguous != bool(ticks%2)
+            out.append(line);protected.append(True);continue
+        if not line.strip():container=False
+        if re.match(rb'^ {0,3}(?:[-+*][ \t]+|[0-9]{1,9}[.)][ \t]+|>)',line):container=True
+        heading=bool(re.match(rb'^ {0,3}#{1,6}(?:[ \t]|$)',line)) or (i+1<len(lines) and bool(re.fullmatch(rb' {0,3}(?:=+|-+)[ \t]*',lines[i+1])))
+        if container or line.startswith((b' ',b'\t',b'>',b'|')) or b'\\' in line or b'<' in line or b'``' in line or (heading and ticks):
+            out.append(line);protected.append(True);continue
+        # Exact single-tick closed spans without leading/trailing whitespace.
+        # No text, punctuation or whitespace inside the code span is changed.
+        if line.count(b'`') and line.count(b'`')%2==0:
+            parts=line.split(b'`')
+            if all(x and x==x.strip() for x in parts[1::2]):
+                line=b''.join(parts)
+        out.append(line);protected.append(False)
+    # Blank lines between literal top-level blocks are parser separators,
+    # not code body whitespace. Keep blanks adjacent to ambiguous containers.
+    joined=[]
+    for i,line in enumerate(out):
+        if not line.strip() and i>0 and i+1<len(out) and not any(protected[i-1:i+2]) and out[i-1].strip() and out[i+1].strip() and not any(x.startswith((b' ',b'\t',b'>',b'|',b'```',b'~~~')) for x in (out[i-1],out[i+1])):
+            continue
+        joined.append(line)
+    return b'\n'.join(joined)
+
+def _inline_fence_views(raw,matches):
+    lines=raw.splitlines(keepends=True)
+    def view(keep_language):
+        chunks=[];cursor=0
+        for start,end,_,info in matches:
+            chunks.append(_inline_block_view(b''.join(lines[cursor:start])).strip(b'\n'))
+            if keep_language:chunks.append(info.strip())
+            chunks.append(_normalized_lines(b''.join(lines[start+1:end])).strip(b'\n'))
+            cursor=end+1
+        chunks.append(_inline_block_view(b''.join(lines[cursor:])).strip(b'\n'))
+        return b'\n'.join(x for x in chunks if x).decode('utf-8')
+    return view(True),view(False)
+
 def augment_scope(raw,sha,*,model,legacy):
     if (type(raw) is not bytes or not re.fullmatch('[0-9a-f]{64}',sha or '') or
         hashlib.sha256(raw).hexdigest()!=sha or type(model) is not str or not model or not callable(legacy)):
         raise ValueError('exact source scope binding')
     matches=_matched_fences(raw)
     original,projection=_body_views(raw,matches) if matches else (None,None)
+    inline_original,inline_projection=_inline_fence_views(raw,matches) if matches else (None,None)
     def allow(payload):
         if (type(payload) is not dict or set(payload)-{'model','input','dimensions'} or
             payload.get('model')!=model or type(payload.get('dimensions',1024)) is not int or
@@ -85,7 +139,11 @@ def augment_scope(raw,sha,*,model,legacy):
             candidate=_normalized_lines(value.encode('utf-8')).decode('utf-8').strip('\n')
             # Whole source lines only; never authorize a cut inside a numeric,
             # signed/decimal, identifier, code, or other lexical token.
-            if len(candidate)<4 or candidate in original or ('\n'+candidate+'\n') not in ('\n'+projection+'\n'):return False
+            if len(candidate)<4:return False
+            needle='\n'+candidate+'\n'
+            if candidate not in original and needle in ('\n'+projection+'\n'):continue
+            if candidate not in inline_original and needle in ('\n'+inline_projection+'\n'):continue
+            return False
         return True
     return allow
 
