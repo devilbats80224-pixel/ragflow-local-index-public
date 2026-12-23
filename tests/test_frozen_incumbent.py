@@ -105,3 +105,22 @@ class StartupRouteTest(unittest.TestCase):
         self.assertTrue(verify_reviewed_sources(expected,live,head_match=True,clean=True))
         for args in ((expected,live,True,False),(expected,{"ragbridge/a.py":b"changed"},True,True),(expected,live,False,True),(expected,live|{"ragbridge/shadow.py":b"extra"},True,True)):
             with self.assertRaises(ValueError):verify_reviewed_sources(args[0],args[1],head_match=args[2],clean=args[3])
+
+    def test_guarded_native_run_checks_after_actual_host_validation(self):
+        from ragbridge.frozen_incumbent import PinnedDockerInvocation
+        prefix=['/fixture/docker','--host','unix:///fixture.sock'];image='sha256:'+'a'*64
+        args=prefix+['run','--rm',image,'python','-I','-B','-c','fixture']
+        clock=[0];calls=[];checks=[]
+        class Fake:
+            def run(self,*a,**kw):calls.append((a,kw));return 'ok'
+        def host():
+            clock[0]=45
+            return True
+        inv=PinnedDockerInvocation(prefix,host,subprocess_api=Fake())
+        def final():
+            checks.append(clock[0]);return clock[0]+60<=90
+        with self.assertRaises(ValueError):inv.run_guarded(args,before_dispatch=final,input=b'fixture',timeout=32)
+        self.assertEqual(checks,[45]);self.assertEqual(calls,[])
+        def ready():return True
+        self.assertEqual(inv.run_guarded(args,before_dispatch=ready,input=b'fixture',timeout=32),'ok')
+        self.assertEqual(len(calls),1);self.assertEqual(calls[0][1]['env'],{})

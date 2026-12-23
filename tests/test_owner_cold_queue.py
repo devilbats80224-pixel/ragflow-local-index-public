@@ -25,3 +25,17 @@ class Test(unittest.TestCase):
  def test_transport_metadata_get_only(self):
   self.assertIn("/jsz?streams=true&consumers=true&config=true",PROBE_SOURCE)
   self.assertEqual(observe(lambda _:json.dumps(snapshot(1)).encode(),phase="after_app")["messages"],0)
+
+class ActiveOwnerTaskTests(unittest.TestCase):
+    def test_named_active_task_only_existing_dataset_document(self):
+        from ragbridge.owner_cold_queue import validate_active
+        d='a'*32;n='b'*32;task='c'*32
+        detail={'name':'RAGFLOW_TASKS','config':{'name':'RAGFLOW_TASKS','subjects':['tasks.>'],'retention':'workqueue','storage':'file'},'messages':1,'consumer_count':1,'consumers':[{'name':'RAGFLOW_CONSUMER','filter_subject':'tasks.>','ack_policy':'explicit','pending':0,'ack_pending':1}]}
+        named={'streams':1,'consumers':1,'messages':1,'details':[detail],'read_only':True}
+        joined={'messages':1,'consumers':1,'tasks':[{'task':task,'document':n,'dataset':d}],'read_only':True}
+        rows=[{'id':n,'ingestion_status':'RUNNING'},{'id':'d'*32,'ingestion_status':'COMPLETED'}]
+        self.assertTrue(validate_active(named,joined,dataset=d,document=n,native_rows=rows))
+        for bad in ({**joined,'tasks':[{'task':task,'document':'e'*32,'dataset':d}]},{**joined,'tasks':[{'task':task,'document':n,'dataset':'e'*32}]},{**joined,'messages':2,'tasks':joined['tasks']*2}):
+            self.assertFalse(validate_active(named,bad,dataset=d,document=n,native_rows=rows))
+        wrong={**named,'details':[detail|{'consumers':[detail['consumers'][0]|{'name':'foreign'}]}]}
+        self.assertFalse(validate_active(wrong,joined,dataset=d,document=n,native_rows=rows))

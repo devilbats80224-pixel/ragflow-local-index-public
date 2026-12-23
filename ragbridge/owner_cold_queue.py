@@ -27,3 +27,20 @@ def validate(snapshot,*,phase):
     return {"phase":phase,"stream":STREAM,"consumers":n,"messages":0,"tasks":[],"read_only":True}
 def observe(run,*,phase):
     return validate(json.loads(run(PROBE_SOURCE)),phase=phase)
+
+def validate_active(named,joined,*,dataset,document,native_rows):
+    """Same existing stream/consumer and actual joined native task rows during one parse.
+    Cold validation remains unchanged. No consumer/queue mutation.
+    """
+    import re
+    from .owner_queue_claim import verify_queue_claim
+    try:
+        require(type(named) is dict and set(named)=={'streams','consumers','messages','details','read_only'} and named['read_only'] is True and type(named['streams']) is int and named['streams']==1 and type(named['consumers']) is int and named['consumers']==1)
+        count=named['messages'];require(type(count) is int and 0<=count<=32 and type(named['details']) is list and len(named['details'])==1)
+        stream=named['details'][0]
+        require(type(stream) is dict and set(stream)=={'name','config','messages','consumer_count','consumers'} and stream['name']==STREAM and stream['config']=={'name':STREAM,'subjects':['tasks.>'],'retention':'workqueue','storage':'file'} and type(stream['messages']) is int and stream['messages']==count and type(stream['consumer_count']) is int and stream['consumer_count']==1 and type(stream['consumers']) is list and len(stream['consumers'])==1)
+        c=stream['consumers'][0];require(type(c) is dict and set(c)=={'name','filter_subject','ack_policy','pending','ack_pending'} and c['name']==CONSUMER and c['filter_subject']=='tasks.>' and c['ack_policy']=='explicit' and all(type(c[k]) is int and 0<=c[k]<=count for k in ('pending','ack_pending')) and c['pending']+c['ack_pending']<=count)
+        require(type(joined) is dict and joined.get('messages')==count and type(joined.get('messages')) is int and all(re.fullmatch('[a-f0-9]{32}',x.get('task','')) for x in joined.get('tasks',[])))
+        require(re.fullmatch('[a-f0-9]{32}',dataset) and re.fullmatch('[a-f0-9]{32}',document))
+        return verify_queue_claim(joined,phase='parse',dataset=dataset,document=document,native_rows=native_rows) is True
+    except (ValueError,TypeError,KeyError,AttributeError):return False
