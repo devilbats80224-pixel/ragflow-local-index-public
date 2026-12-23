@@ -1,13 +1,13 @@
-name: Vendor offline parser fixture
+name: Vendor offline parser crossbuild fixture
 on:
   push:
-    branches: [research/vendor-offline-parser-fixture]
+    branches: [research/vendor-offline-parser-crossbuild]
 permissions:
   contents: read
 jobs:
   vendor-offline-fixture:
-    name: Vendor exact parser / macOS ARM64
-    runs-on: macos-26
+    name: Vendor exact parser / Linux execution + Darwin ARM64 crossbuild
+    runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -49,9 +49,12 @@ jobs:
           work="$RUNNER_TEMP/ragflow-vendor"
           out="$RUNNER_TEMP/vendor-fixture-artifact"
           cd "$work"
-          test "$(go env GOOS)" = darwin
-          test "$(go env GOARCH)" = arm64
-          CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false -o "$out/ragflow-offline-fixture" ./cmd/public_vendor_offline_fixture
+          test "$(go env GOOS)" = linux
+          CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false -o "$RUNNER_TEMP/ragflow-offline-fixture-linux" ./cmd/public_vendor_offline_fixture
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -mod=readonly -trimpath -buildvcs=false -o "$out/ragflow-offline-fixture" ./cmd/public_vendor_offline_fixture
+          file "$out/ragflow-offline-fixture" > "$out/darwin-file.txt"
+          grep -Eq 'Mach-O 64-bit executable arm64' "$out/darwin-file.txt"
+          printf '%s\n' 'Darwin ARM64 cross-compiled only; local synthetic execution not yet verified' > "$out/darwin-runtime-status.txt"
           git diff --exit-code -- go.mod go.sum
           go version > "$out/go-version.txt"
           printf '%s\n' db1cd5929a7885a3074547791f5ecc4d2f891739 > "$out/vendor-commit.txt"
@@ -63,8 +66,8 @@ jobs:
           out="$RUNNER_TEMP/vendor-fixture-artifact"
           export TIKTOKEN_CACHE_DIR="$out/tokenizer-cache"
           export HTTPS_PROXY=http://127.0.0.1:1 HTTP_PROXY=http://127.0.0.1:1 ALL_PROXY=http://127.0.0.1:1
-          "$out/ragflow-offline-fixture" --synthetic-only > "$out/public-fixture.json"
-          "$out/ragflow-offline-fixture" --synthetic-only > "$RUNNER_TEMP/public-fixture-second.json"
+          "$RUNNER_TEMP/ragflow-offline-fixture-linux" --synthetic-only > "$out/public-fixture.json"
+          "$RUNNER_TEMP/ragflow-offline-fixture-linux" --synthetic-only > "$RUNNER_TEMP/public-fixture-second.json"
           if ! cmp -s "$out/public-fixture.json" "$RUNNER_TEMP/public-fixture-second.json"; then
             echo "::error::Synthetic repeat expected exact same source/chunk/payload digests; actual differs"
             exit 1
@@ -77,11 +80,11 @@ jobs:
           print('Verified deterministic public synthetic parser/chunker/embedding mapping:',v['chunks'],'chunks',len(v['batches']),'batches')
           PY
           cd "$out"
-          shasum -a 256 ragflow-offline-fixture tokenizer-cache/* public-fixture.json go-version.txt vendor-commit.txt vendor-tree.txt > SHA256SUMS
+          shasum -a 256 ragflow-offline-fixture tokenizer-cache/* public-fixture.json go-version.txt vendor-commit.txt vendor-tree.txt darwin-file.txt darwin-runtime-status.txt > SHA256SUMS
       - name: Publish public-only offline fixture artifact
         uses: actions/upload-artifact@v4
         with:
-          name: public-vendor-parser-offline-fixture-darwin-arm64
+          name: public-vendor-parser-crossbuilt-darwin-arm64-linux-proof
           path: ${{ runner.temp }}/vendor-fixture-artifact
           if-no-files-found: error
           retention-days: 7
@@ -91,7 +94,7 @@ jobs:
         run: |
           {
             echo '### Vendor offline parser fixture failed'
-            echo 'Expected: exact source/lock and public BPE pins, ARM64 build, same synthetic digests twice, first batch 16, artifact uploaded.'
+            echo 'Expected: exact source/lock and public BPE pins, Linux synthetic executable and Darwin ARM64 crossbuild architecture, same Linux synthetic digests twice, first batch 16, artifact uploaded.'
             echo 'Actual: at least one mandatory stage did not succeed; see the first failed named step and its technical error above. No private input was used.'
             echo 'Do not infer historical payload equivalence or bypass the failed stage.'
           } >> "$GITHUB_STEP_SUMMARY"
