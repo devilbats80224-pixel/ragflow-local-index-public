@@ -1,0 +1,97 @@
+name: Vendor offline parser fixture
+on:
+  push:
+    branches: [research/vendor-offline-parser-fixture]
+permissions:
+  contents: read
+jobs:
+  vendor-offline-fixture:
+    name: Vendor exact parser / macOS ARM64
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch exact public vendor source
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/ragflow-vendor"
+          git init "$work"
+          git -C "$work" remote add origin https://github.com/infiniflow/ragflow.git
+          git -C "$work" fetch --depth 1 origin db1cd5929a7885a3074547791f5ecc4d2f891739
+          git -C "$work" checkout --detach FETCH_HEAD
+          test "$(git -C "$work" rev-parse HEAD)" = db1cd5929a7885a3074547791f5ecc4d2f891739
+          test "$(git -C "$work" rev-parse HEAD^{tree})" = 36ddc474cdc6c4558d0ee42bfc3a5cdd5289ce9f
+          test "$(shasum -a 256 "$work/go.mod" | awk '{print $1}')" = 7654addd07f5eb2db5d18b496775c903b08c69cbbd36e07b041067da0dfd61e4
+          test "$(shasum -a 256 "$work/go.sum" | awk '{print $1}')" = eefc1821e9f59b7dbca5c6f6f75cd53e83c47e604bd0c11f4f040fb230fbb7e8
+          mkdir "$work/cmd/public_vendor_offline_fixture"
+          cp ci/vendor_offline_parser/main.go "$work/cmd/public_vendor_offline_fixture/main.go"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Fetch and verify public cl100k BPE asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/vendor-fixture-artifact"
+          mkdir -p "$out/tokenizer-cache"
+          url='https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken'
+          key="$(printf '%s' "$url" | shasum -a 1 | awk '{print $1}')"
+          curl --fail --silent --show-error --location --max-time 30 "$url" -o "$out/tokenizer-cache/$key"
+          test "$(shasum -a 256 "$out/tokenizer-cache/$key" | awk '{print $1}')" = 223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7
+      - name: Build public synthetic fixture against exact vendor lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/ragflow-vendor"
+          out="$RUNNER_TEMP/vendor-fixture-artifact"
+          cd "$work"
+          test "$(go env GOOS)" = darwin
+          test "$(go env GOARCH)" = arm64
+          CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false -o "$out/ragflow-offline-fixture" ./cmd/public_vendor_offline_fixture
+          git diff --exit-code -- go.mod go.sum
+          go version > "$out/go-version.txt"
+          printf '%s\n' db1cd5929a7885a3074547791f5ecc4d2f891739 > "$out/vendor-commit.txt"
+          printf '%s\n' 36ddc474cdc6c4558d0ee42bfc3a5cdd5289ce9f > "$out/vendor-tree.txt"
+      - name: Prove deterministic public synthetic parsing and batch digests
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/vendor-fixture-artifact"
+          export TIKTOKEN_CACHE_DIR="$out/tokenizer-cache"
+          export HTTPS_PROXY=http://127.0.0.1:1 HTTP_PROXY=http://127.0.0.1:1 ALL_PROXY=http://127.0.0.1:1
+          "$out/ragflow-offline-fixture" --synthetic-only > "$out/public-fixture.json"
+          "$out/ragflow-offline-fixture" --synthetic-only > "$RUNNER_TEMP/public-fixture-second.json"
+          if ! cmp -s "$out/public-fixture.json" "$RUNNER_TEMP/public-fixture-second.json"; then
+            echo "::error::Synthetic repeat expected exact same source/chunk/payload digests; actual differs"
+            exit 1
+          fi
+          python3 - "$out/public-fixture.json" <<'PY'
+          import json,re,sys
+          v=json.load(open(sys.argv[1]))
+          assert v['kind']=='public_vendor_synthetic_default_candidate' and v['historical_verified'] is False and v['chunks']>=16
+          assert v['batches'][0]['input_count']==16 and all(type(x['input_count']) is int and 1<=x['input_count']<=16 and re.fullmatch('[0-9a-f]{64}',x['payload_sha']) for x in v['batches'])
+          print('Verified deterministic public synthetic parser/chunker/embedding mapping:',v['chunks'],'chunks',len(v['batches']),'batches')
+          PY
+          cd "$out"
+          shasum -a 256 ragflow-offline-fixture tokenizer-cache/* public-fixture.json go-version.txt vendor-commit.txt vendor-tree.txt > SHA256SUMS
+      - name: Publish public-only offline fixture artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-vendor-parser-offline-fixture-darwin-arm64
+          path: ${{ runner.temp }}/vendor-fixture-artifact
+          if-no-files-found: error
+          retention-days: 7
+      - name: Explain first failing fixture stage
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo '### Vendor offline parser fixture failed'
+            echo 'Expected: exact source/lock and public BPE pins, ARM64 build, same synthetic digests twice, first batch 16, artifact uploaded.'
+            echo 'Actual: at least one mandatory stage did not succeed; see the first failed named step and its technical error above. No private input was used.'
+            echo 'Do not infer historical payload equivalence or bypass the failed stage.'
+          } >> "$GITHUB_STEP_SUMMARY"
