@@ -62,14 +62,14 @@ class RetryPermit:
     expires:int
     minimum_budget:int
 
-def _ancestry(j,o):
+def _ancestry(j,o,*,reread=False):
     e=j.event
-    _need(type(j) is EventJournal and type(o) is FailedParseObservation and j.prior()=='parse_intent')
+    _need(type(j) is EventJournal and type(o) is FailedParseObservation and j.prior() in (('parse_intent','verified') if reread else ('parse_intent',)))
     _need((o.event_key,o.dataset,o.old_id,o.old_sha,o.source_sha)==(e.key,e.dataset,e.old_id,e.old_sha,e.new_sha) and o.document!=e.old_id)
     _need(all(_hex(x,32) for x in (o.document,o.task,o.log)) and all(_hex(x,64) for x in (o.identity,o.failed_event_sha,o.prior_dispatch)))
     _need(type(o.run_count) is int and o.run_count>0 and type(o.failed_event) is int and o.failed_event>0 and
           o.status=='FAILED' and type(o.chunk_count) is int and o.chunk_count==0 and type(o.index_rows) is int and o.index_rows==0 and o.queue_empty is True and o.reason=='input_scope')
-    _need(j.read('event_identity')['value']==asdict(e) and j.maybe('complete') is None and j.maybe('citation') is None)
+    _need(j.read('event_identity')['value']==asdict(e) and (reread or j.maybe('complete') is None and j.maybe('citation') is None))
     upload=j.read('upload_observation')['value']
     _need(upload['native_id']==o.document and upload['source_sha']==e.new_sha and _hex(upload['native_proof_sha'],64))
     for key in ('upload','parse'):
@@ -151,12 +151,12 @@ def final_retry_guard(p,j,*,marker,observe,verify_native,verify_authority,now):
     if remaining<p.minimum_budget:return held('insufficient_budget',remaining,dispatch)
     return True
 
-def completed_retry_attempt(j,*,task,previous_log,current_log,run_count,status,chunks,source_sha,independent,proof_sha):
-    """Actual completed new native run must prove same task and immutable old log."""
+def _completion_value(j,*,task,previous_log,current_log,run_count,status,chunks,source_sha,proof_sha):
+    """Pure structural validation; independent native proof is separate."""
     issued=j.read('parse_retry_issued');p=RetryPermit(**issued['value']['permit']);_issued(p,j)
     send=j.read('parse_retry_send_intent');dispatch=j.read('parse_retry_native_dispatch')
     permit=j.read('parse_retry_permit');intent=j.read('parse_retry_intent');claim=j.read('parse_retry_dispatch_claim');transport=j.read('parse_retry_transport_claim')
-    obs=FailedParseObservation(**issued['value']['observation'])
+    obs=FailedParseObservation(**issued['value']['observation']);_ancestry(j,obs,reread=True)
     _need(permit['value']=={'permit':asdict(p),'issued_sha':issued['sha']} and
           intent['value']=={'permit_sha':permit['sha'],'issued_sha':issued['sha'],'prior_dispatch':obs.prior_dispatch} and
           claim['value']=={'permit_sha':permit['sha'],'intent_sha':intent['sha']} and
@@ -167,8 +167,19 @@ def completed_retry_attempt(j,*,task,previous_log,current_log,run_count,status,c
     _need(j.maybe('parse_retry_not_sent') is None and dispatch['value']['send_intent_sha']==send['sha'] and
           task==p.task and previous_log==p.prior_log and _hex(current_log,32) and current_log!=previous_log and type(run_count) is int and run_count==p.prior_run+1 and status=='COMPLETED' and type(chunks) is int and chunks>0 and source_sha==j.event.new_sha and _hex(proof_sha,64))
     result={'task':task,'document':p.document,'previous_log':previous_log,'current_log':current_log,'run_count':run_count,'status':status,'chunks':chunks,'source_sha':source_sha,'proof_sha':proof_sha,'send_intent_sha':send['sha'],'native_dispatch_sha':dispatch['sha']}
+    return result
+
+def completed_retry_attempt(j,*,task,previous_log,current_log,run_count,status,chunks,source_sha,independent,proof_sha):
+    result=_completion_value(j,task=task,previous_log=previous_log,current_log=current_log,run_count=run_count,status=status,chunks=chunks,source_sha=source_sha,proof_sha=proof_sha)
     _need(independent(j.event,result.copy())==proof_sha)
     prior=j.maybe('parse_retry_completed')
     if prior is None:j.record('parse_retry_completed',result)
     else:_need(prior['value']==result)
-    return send['sha']
+    return result['send_intent_sha']
+
+def retry_completion_receipt(j):
+    """Read only exact durable retry completion and full historical ancestry."""
+    receipt=j.read('parse_retry_completed');x=receipt['value']
+    expected=_completion_value(j,**{k:x[k] for k in ('task','previous_log','current_log','run_count','status','chunks','source_sha','proof_sha')})
+    _need(x==expected)
+    return receipt

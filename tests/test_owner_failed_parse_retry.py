@@ -93,3 +93,57 @@ class Test(unittest.TestCase):
         p=self.issue();m=self.prepare(p);samples=iter([10,9])
         self.assertFalse(final_retry_guard(p,self.j,marker=m,observe=lambda:self.obs,verify_native=lambda e,o:o.digest,verify_authority=lambda *_:AUTH,now=lambda:next(samples)))
         self.assertEqual(self.j.read('parse_retry_not_sent')['value']['reason'],'clock_invalid')
+
+    def test_lost_retry_ack_reconciles_only_exact_new_completion(self):
+        import hashlib,json
+        from ragbridge.owner_event_lifecycle import StepCoordinator
+        graph={E.path:{'id':OLD,'sha256':A}}|{f'f{i}.md':{'id':f'{i+20:032x}','sha256':f'{i+20:064x}'} for i in range(21)}
+        target=graph|{E.path:{'id':NEW,'sha256':B}}
+        digest=hashlib.sha256(json.dumps(target,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
+        p=self.issue();m=self.prepare(p);self.assertTrue(self.guard(p,m))
+        c=StepCoordinator();calls=[]
+        def fail():raise TimeoutError('synthetic lost ACK')
+        c.item(fail,event=E,predecessor_graph=graph,disarm=lambda:None,record=lambda _:None,phase=lambda:'retry')
+        o=Observation(D,J,B,A,True,((NEW,B,'COMPLETED'),))
+        native={'dataset':D,'old_id':OLD,'old_sha':A,'new_id':NEW,'new_sha':B,'status':'COMPLETED','chunk_count':3,'proof_sha':'8'*64}
+        proof={'native_id':NEW,'source_sha':B,'proof_sha':'8'*64,'native_observation':native}
+        def retry(e,obs):
+            calls.append('retry_read')
+            return completed_retry_attempt(self.j,task=TASK,previous_log=LOG,current_log=NEWLOG,run_count=2,status='COMPLETED',chunks=3,source_sha=B,independent=lambda *_:'9'*64,proof_sha='9'*64)
+        def reconcile(e,obs,z):
+            calls.append('cite')
+            citation={'event':E.key,'mode':'append','native':native,'parse_attempt':m,'next_graph':digest,'active_citations':'a'*64,'archive':'b'*64}
+            self.j.record('citation',citation);self.j.record('complete',{'candidate':citation,'graph':target})
+            return {'status':'verified_active_event','native_writes':0,'graph':digest}
+        def run(verify_retry=lambda e,r:r['sha'],verify_complete=lambda *_:None,observation=o):
+            return c.reconcile_failed_retry_completed(E,self.j,observe=lambda:observation,record_retry_completion=retry,verify_retry=verify_retry,native_proof=lambda *_:proof,verify_native=lambda *_:proof['proof_sha'],reconcile_readonly=reconcile,verify_complete=verify_complete)
+        self.assertEqual(run(observation=replace(o,identity=I))['status'],'hold_ambiguous')
+        self.assertEqual(calls,[])
+        self.assertEqual(run(verify_retry=lambda *_:'0'*64)['status'],'hold_ambiguous')
+        self.assertEqual(calls,['retry_read'])
+        self.assertEqual(run()['status'],'hold_ambiguous')
+        self.assertEqual(calls,['retry_read','retry_read','cite'])
+        self.assertEqual(run(verify_complete=lambda e,r,retry_receipt:digest)['status'],'verified_active_event')
+        self.assertEqual(calls,['retry_read','retry_read','cite'])
+        self.assertFalse(c.held_for(E));self.assertEqual(c.ordinary(lambda:'ordinary healthy'),'ordinary healthy')
+
+    def test_legacy_completed_path_denies_same_identity_retry_before_callbacks(self):
+        from ragbridge.owner_event_lifecycle import StepCoordinator
+        self.obs=replace(self.obs,identity=I);p=self.issue();m=self.prepare(p);self.assertTrue(self.guard(p,m))
+        graph={E.path:{'id':OLD,'sha256':A}}|{f'f{i}.md':{'id':f'{i+20:032x}','sha256':f'{i+20:064x}'} for i in range(21)}
+        c=StepCoordinator()
+        def fail():raise TimeoutError()
+        c.item(fail,event=E,predecessor_graph=graph,disarm=lambda:None,record=lambda _:None,phase=lambda:'retry')
+        calls=[];o=Observation(D,I,B,A,True,((NEW,B,'COMPLETED'),))
+        native={'dataset':D,'old_id':OLD,'old_sha':A,'new_id':NEW,'new_sha':B,'status':'COMPLETED','chunk_count':3,'proof_sha':'8'*64}
+        proof={'native_id':NEW,'source_sha':B,'proof_sha':'8'*64,'native_observation':native}
+        result=c.reconcile_completed(E,self.j,observe=lambda:calls.append('observe') or o,native_proof=lambda *_:proof,verify_native=lambda *_:'8'*64,reconcile_readonly=lambda *_:calls.append('legacy cite'),verify_complete=lambda *_:None)
+        self.assertEqual(result['status'],'hold_ambiguous');self.assertEqual(calls,[])
+    def test_retry_completion_reread_rejects_tampered_old_chain(self):
+        import json
+        from ragbridge.owner_failed_parse_retry import retry_completion_receipt
+        p=self.issue();m=self.prepare(p);self.assertTrue(self.guard(p,m))
+        completed_retry_attempt(self.j,task=TASK,previous_log=LOG,current_log=NEWLOG,run_count=2,status='COMPLETED',chunks=3,source_sha=B,independent=lambda *_:'9'*64,proof_sha='9'*64)
+        old=self.j.root/self.j._name('upload_intent');x=json.loads(old.read_text());x['value']['permit_sha']='0'*64
+        old.write_text(json.dumps(x,sort_keys=True,separators=(',',':'),ensure_ascii=False))
+        with self.assertRaises(ValueError):retry_completion_receipt(self.j)
