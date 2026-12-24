@@ -36,21 +36,44 @@ def make_tunnel_lookup(legacy_paths, load_inventory, native_lookup):
     separately pinned native reader; neither callback is selected by a caller.
     No authorization/rebind is added to the existing MCP session lifecycle.
     """
+    return _make_lookup(legacy_paths,load_inventory,native_lookup,registered=False)
+
+
+def make_registered_tunnel_lookup(approved_paths, load_registered, native_lookup):
+    """Opt-in read-only route for a separately authenticated registered owner.
+
+    The trusted local controller (never the request) must verify its current
+    owner, wrapper and fixed approved source scope, and return a detached
+    snapshot containing source_hashes and the authoritative active_graph_sha.
+    Revalidate the same snapshot before and after the native call.  The graph
+    digest in a native response proves nothing without this independent seal.
+    """
+    return _make_lookup(approved_paths,load_registered,native_lookup,registered=True)
+
+
+def _make_lookup(legacy_paths,load_inventory,native_lookup,*,registered):
     old=frozenset(legacy_paths)
     if not 1<=len(old)<=256 or not all(map(_path,old)):
         raise ValueError('invalid old allowlist')
 
     def inventory():
         native=load_inventory()
+        graph=None
+        if registered:
+            if (type(native) is not dict or set(native)!={'source_hashes','active_graph_sha'} or
+                    type(native['active_graph_sha']) is not str or not _SHA.fullmatch(native['active_graph_sha'])):
+                raise ValueError('invalid registered graph seal')
+            graph=native['active_graph_sha']
+            native=native['source_hashes']
         if type(native) is not dict or not 1<=len(native)<=256 or any(
                 not _path(p) or type(h) is not str or not _SHA.fullmatch(h) for p,h in native.items()):
             raise ValueError('invalid verified source inventory')
         approved={p:h for p,h in native.items() if p in old}
         # The native tool does not accept per-call scopes. Do not send a
         # connector query against a larger inventory and filter only on return.
-        if not approved or approved.keys()!=native.keys():
+        if not approved or approved.keys()!=native.keys() or registered and native.keys()!=old:
             raise ValueError('unapproved native query scope')
-        return dict(native),approved
+        return dict(native),approved,graph
 
     def lookup(message):
         if (type(message) is not dict or set(message)!={'jsonrpc','id','method','params'} or
@@ -75,7 +98,7 @@ def make_tunnel_lookup(legacy_paths, load_inventory, native_lookup):
         q=source_query.strip()
         if not 2<=len(q)<=240 or type(limit) is not int or not 1<=limit<=5:
             raise ValueError('invalid lookup bounds')
-        native,allowed=inventory()
+        native,allowed,graph=inventory()
         request={'jsonrpc':'2.0','id':message['id'],'method':'tools/call',
                  'params':{'name':RAG,'arguments':{'query':q,'limit':limit}}}
         reply=native_lookup(request)
@@ -89,7 +112,10 @@ def make_tunnel_lookup(legacy_paths, load_inventory, native_lookup):
         if type(item) is not dict or set(item)!={'type','text'} or item['type']!='text' or type(item['text']) is not str or len(item['text'])>35_000:
             raise ValueError('invalid native result content')
         payload=json.loads(item['text'],object_pairs_hook=_object)
-        if (type(payload) is not dict or set(payload)!={'indexed_current_notes','results','source_notes','status'} or
+        expected={'indexed_current_notes','results','source_notes','status'}
+        if registered: expected.add('active_graph_sha')
+        if (type(payload) is not dict or set(payload)!=expected or
+            registered and payload['active_graph_sha']!=graph or
             payload['status'] not in ('ok','no_verified_match') or type(payload['indexed_current_notes']) is not int or
             payload['indexed_current_notes']!=len(native) or type(payload['source_notes']) is not int or
             payload['source_notes']!=len(native)):
@@ -109,7 +135,7 @@ def make_tunnel_lookup(legacy_paths, load_inventory, native_lookup):
             if accepted in clean:
                 raise ValueError('duplicate native reference')
             clean.append(accepted)
-        if inventory()!=(native,allowed):
+        if inventory()!=(native,allowed,graph):
             raise ValueError('source inventory changed during lookup')
         return {'jsonrpc':'2.0','id':request['id'],'result':{'content':[{'type':'text','text':json.dumps(
                {'indexed_current_notes':len(allowed),'source_notes':len(allowed),'status':payload['status'],'results':clean},ensure_ascii=False)}]}}
