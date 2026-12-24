@@ -95,3 +95,71 @@ class TunnelLookupTests(unittest.TestCase):
         for case in cases:
             self.assertTrue(run(case)['result']['isError'])
         self.assertEqual(sent,[])
+
+class RegisteredTunnelLookupTests(unittest.TestCase):
+    def setUp(self):
+        self.paths={f'topics/{n:02}.md' for n in range(22)}
+        self.current={p:A for p in self.paths}
+        self.current['topics/00.md']=B
+        self.current['topics/01.md']=B
+        self.graph='c'*64
+        self.sent=[]
+
+    def snapshot(self):
+        return {'source_hashes':dict(self.current),'active_graph_sha':self.graph}
+
+    def native(self, p=None):
+        if p is None:
+            p={'indexed_current_notes':22,'source_notes':22,'status':'ok','active_graph_sha':self.graph,
+               'results':[payload('topics/00.md',B)['results'][0],payload('topics/01.md',B)['results'][0]]}
+        return lambda q:(self.sent.append(q),wrap(p))[1]
+
+    def route(self, snapshot=None, response=None):
+        from ragbridge.tunnel_lookup import make_registered_tunnel_lookup
+        adapter=make_registered_tunnel_lookup(self.paths,snapshot or self.snapshot,response or self.native())
+        return lambda q:dispatch(q,lambda x:('legacy',x),adapter,'approved-new')
+
+    def test_registered_changed_two_exact_current_graph(self):
+        run=self.route()
+        p=json.loads(run(request())['result']['content'][0]['text'])
+        self.assertEqual(p['indexed_current_notes'],22)
+        self.assertEqual({r['source_path']:r['sha256'] for r in p['results']},
+                         {'topics/00.md':B,'topics/01.md':B})
+        self.assertEqual(self.sent,[request(limit=4)])
+
+    def test_legacy_api_still_rejects_extra_graph_field(self):
+        old=make_tunnel_lookup(self.paths,lambda:self.current,self.native())
+        self.assertTrue(dispatch(request(),lambda x:x,old,'approved-new')['result']['isError'])
+
+    def test_registered_scope_or_untrusted_snapshot_never_forwards(self):
+        invalid=[{'source_hashes':self.current,'active_graph_sha':'not-a-digest'},
+                 {'source_hashes':{**self.current,'foreign.md':A},'active_graph_sha':self.graph},
+                 {'source_hashes':{p:h for p,h in self.current.items() if p!='topics/01.md'},'active_graph_sha':self.graph},
+                 {**self.snapshot(),'owner':'caller'},
+                 {'source_hashes':{**self.current,'topics/00.md':None},'active_graph_sha':self.graph}]
+        for snapshot in invalid:
+            self.assertTrue(self.route(snapshot=lambda:snapshot)(request())['result']['isError'])
+        self.assertEqual(self.sent,[])
+
+    def test_registered_wrong_native_graph_scope_stale_source_and_drift_fail_closed(self):
+        valid={'indexed_current_notes':22,'source_notes':22,'status':'ok','active_graph_sha':self.graph,
+               'results':[payload('topics/00.md',B)['results'][0]]}
+        for response in ({**valid,'active_graph_sha':A},
+                         {k:v for k,v in valid.items() if k!='active_graph_sha'},
+                         {**valid,'results':[payload('topics/00.md',A)['results'][0]]},
+                         {**valid,'results':[payload('foreign.md',B)['results'][0]]},
+                         {**valid,'source_notes':21}):
+            out=self.route(response=self.native(response))(request())
+            self.assertTrue(out['result']['isError'])
+            self.assertNotIn('Sample sentence',json.dumps(out))
+        for after in ({**self.snapshot(),'active_graph_sha':A},
+                      {**self.snapshot(),'source_hashes':{**self.current,'topics/01.md':A}}):
+            seq=iter([self.snapshot(),after])
+            self.assertTrue(self.route(snapshot=lambda:next(seq))(request())['result']['isError'])
+
+    def test_registered_request_cannot_supply_owner_graph_or_scope(self):
+        run=self.route()
+        for field in ('active_graph_sha','owner','dataset','path','socket','pid'):
+            q=request();q['params']['arguments'][field]='external'
+            self.assertTrue(run(q)['result']['isError'])
+        self.assertEqual(self.sent,[])
