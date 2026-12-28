@@ -186,7 +186,8 @@ checks the currently published three registration receipts (SHA and inode),
 the immutable seven-role cohort and independently observed current instances,
 the precise active/retained catalog and durable intent-journal pin, no incumbent
 listener/writer or unresolved intent, and a new isolated candidate identity.
-It invokes only existing caller-supplied authenticated inventory and exact
+The independent owner admission check precedes every native read, including
+collection of the citation evidence. It invokes only existing caller-supplied authenticated inventory and exact
 original read callbacks through the existing generation projection verifier.
 No unlisted document is retrieved; the original bytes never leave this process.
 Only a current private candidate with two distinct fresh source-bound citations,

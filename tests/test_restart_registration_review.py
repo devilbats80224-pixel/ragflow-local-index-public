@@ -42,10 +42,12 @@ class RestartRegistrationReview(unittest.TestCase):
                               authorize=lambda:True,receipt_out=lambda *a:calls.append(a) or digest('receipt'))
         self.assertEqual(calls,[],'original one-shot gate never adopts current running instances')
 
-    def run_review(self, request, snapshot, candidate, *, trusted=True, monitor=None, active_current=None, rows=None, original=None, admitted=True):
+    def run_review(self, request, snapshot, candidate, *, trusted=True, monitor=None, active_current=None, rows=None, original=None, admitted=True, readback=None):
+        identity={k:v for k,v in candidate.items() if k not in ('citations','wrong_scope')}
         return review.review_restart(request, observe=monitor or (lambda:copy.deepcopy(snapshot)),
-            candidate_readback=lambda:copy.deepcopy(candidate),
-            candidate_current=active_current or (lambda evidence:evidence==candidate),
+            candidate_identity=lambda:copy.deepcopy(identity),
+            candidate_readback=readback or (lambda:copy.deepcopy(candidate)),
+            candidate_current=active_current or (lambda evidence:evidence==identity),
             native_catalog=rows or (lambda:[{'id':f'{n:032x}','ingestion_status':'COMPLETED' if n!=34 else 'FAIL','chunk_count':1 if n!=34 else 0} for n in range(1,35)]),
             native_original=original or (lambda document:f'document-{int(document,16)}'.encode()),
             independently_admit=lambda *_:admitted, independently_verify=lambda *_:trusted)
@@ -122,7 +124,7 @@ class RestartRegistrationReview(unittest.TestCase):
         r,s,c=example();calls=0
         def current(evidence):
             nonlocal calls
-            self.assertEqual(evidence,c)
+            self.assertEqual(evidence,{k:v for k,v in c.items() if k not in ('citations','wrong_scope')})
             calls+=1
             return calls==1
         with self.assertRaises(ValueError):
@@ -157,5 +159,11 @@ class RestartRegistrationReview(unittest.TestCase):
             reads.append(doc)
             return b'synthetic'
         with self.assertRaises(ValueError):
-            self.run_review(r,s,c,rows=catalog,original=original,admitted=False)
+            self.run_review(r,s,c,rows=catalog,original=original,admitted=False,readback=lambda:reads.append('citations'))
         self.assertEqual(reads,[])
+
+    def test_candidate_readback_must_still_match_admitted_identity(self):
+        r,s,c=example()
+        foreign=copy.deepcopy(c);foreign['socket']=[1,27]
+        with self.assertRaises(ValueError):
+            self.run_review(r,s,c,readback=lambda:foreign)

@@ -20,9 +20,10 @@ REQUEST={'prior_boot','review_id','label','endpoint','dataset','registry','pins'
          'cohort','graph','active','active_manifest','retained_manifest','retained_graph','retained_count','journal','expected_candidate','prior_socket','prior_reader'}
 SNAPSHOT={'registry','cohort','graph','retained_graph','retained_count','journal','dataset','label','endpoint','owner_count',
           'socket','writer_enabled','pending','unknown','known_not_sent'}
-CANDIDATE={'review_id','code','label','endpoint','dataset','graph','active','retained_graph','retained_count','socket',
+CANDIDATE_IDENTITY={'review_id','code','label','endpoint','dataset','graph','active','retained_graph','retained_count','socket',
            'candidate_instance','candidate_owner_count','published','writer_enabled','native_writes',
-           'query_only','citations','wrong_scope'}
+           'query_only'}
+CANDIDATE=CANDIDATE_IDENTITY|{'citations','wrong_scope'}
 
 
 def _need(ok):
@@ -63,21 +64,23 @@ def _running(rows,pins):
         {rows[k]['instance'] for k in ROLES})==len(ROLES)
 
 
-def review_restart(request, *, observe, candidate_readback, candidate_current, native_catalog, native_original, independently_admit, independently_verify):
+def review_restart(request, *, observe, candidate_identity, candidate_readback, candidate_current, native_catalog, native_original, independently_admit, independently_verify):
     """Return a review summary, never a permission or executable launch plan.
 
     The independently pinned request comes from the currently published
     registration, not the historic predecessor whose one-time gate failed.
     Observe the existing cohort and registered endpoint (no incumbent);
-    candidate_readback describes a separately approved isolated read-only
-    instance, fresh socket and native evidence. The caller supplies the
+    candidate_identity is metadata-only for a separately approved isolated
+    read-only instance and fresh socket. The caller supplies the
     existing authenticated inventory and exact-original GET callbacks only,
     not a generic request or writer. Only independently pinned document IDs
     are read; originals are checked and discarded locally by the existing
     read_native_projection contract.  The independently_admit callback must first attest the exact already
     authorized read-only candidate and pinned source scope; it cannot issue a
-    new grant. The caller must independently authenticate provenance, fresh challenge/source binding, current active and
-    retained graph, original digests and complete membership. candidate_current
+    new grant. Only after admission may candidate_readback collect fresh native
+    citation evidence. The caller must independently authenticate provenance,
+    fresh challenge/source binding, current active and retained graph, original
+    digests and complete membership. candidate_current
     must independently recheck the exact candidate socket/instance and evidence
     after the verifier returns; this function only checks exact evidence shape and
     agreement.  Production activation still needs a separate review/approval.
@@ -90,7 +93,7 @@ def review_restart(request, *, observe, candidate_readback, candidate_current, n
         and _registry(r['registry']) and _active(r['active']) and _socket(r['prior_socket'])
         and type(r['retained_count']) is int and r['retained_count']>=22
         and _running(r['cohort'],r['pins'])
-        and all(callable(x) for x in (observe,candidate_readback,candidate_current,native_catalog,native_original,independently_admit,independently_verify)))
+        and all(callable(x) for x in (observe,candidate_identity,candidate_readback,candidate_current,native_catalog,native_original,independently_admit,independently_verify)))
     active=_flatten(r['active_manifest']); retained=_flatten(r['retained_manifest'])
     _need(active==r['active'] and len(active|retained)==r['retained_count']
           and all(active[k]==retained[k] for k in active.keys()&retained.keys()))
@@ -105,8 +108,9 @@ def review_restart(request, *, observe, candidate_readback, candidate_current, n
         return s
 
     first=check()
-    c=deepcopy(candidate_readback())
-    _need(_exact(c,CANDIDATE) and c['review_id']==r['review_id'] and c['code']==r['expected_candidate']
+    identity=deepcopy(candidate_identity())
+    c=identity
+    _need(_exact(c,CANDIDATE_IDENTITY) and c['review_id']==r['review_id'] and c['code']==r['expected_candidate']
           and all(c[k]==r[k] for k in ('label','endpoint','dataset','graph','active','retained_graph','retained_count'))
           and type(c['retained_count']) is int
           and _active(c['active']) and _socket(c['socket']) and c['socket']!=r['prior_socket']
@@ -114,15 +118,8 @@ def review_restart(request, *, observe, candidate_readback, candidate_current, n
           and type(c['candidate_owner_count']) is int and c['candidate_owner_count']==1
           and c['published'] is False and c['writer_enabled'] is False
           and c['query_only'] is True and _zero(c['native_writes']))
-    citations=c['citations'];negative=c['wrong_scope']
-    _need(type(citations) is list and len(citations)==2 and all(
-        _exact(x,{'document','sha','challenge'}) and _id(x['document'])
-        and r['active'].get(x['document'])==x['sha'] and _hash(x['challenge']) for x in citations)
-        and len({x['document'] for x in citations})==2 and len({x['sha'] for x in citations})==2
-        and _exact(negative,{'challenge','refused'}) and negative['refused'] is True
-        and _hash(negative['challenge']) and len({x['challenge'] for x in citations}|{negative['challenge']})==3)
     def current():
-        _need(candidate_current(deepcopy(c)) is True and check()==first)
+        _need(candidate_current(deepcopy(identity)) is True and check()==first)
     def inventory():
         current(); rows=native_catalog(); current()
         return rows
@@ -131,11 +128,21 @@ def review_restart(request, *, observe, candidate_readback, candidate_current, n
         current(); body=native_original(document); current()
         return body
     current()
-    _need(independently_admit(deepcopy(r),deepcopy(first),deepcopy(c)) is True)
+    _need(independently_admit(deepcopy(r),deepcopy(first),deepcopy(identity)) is True)
     current()
     actual=read_native_projection(r['active_manifest'],r['retained_manifest'],inventory,original)
     _need(actual==tuple(sorted(active)))
     current()
+    c=deepcopy(candidate_readback())
+    current()
+    _need(_exact(c,CANDIDATE) and {k:c[k] for k in CANDIDATE_IDENTITY}==identity)
+    citations=c['citations'];negative=c['wrong_scope']
+    _need(type(citations) is list and len(citations)==2 and all(
+        _exact(x,{'document','sha','challenge'}) and _id(x['document'])
+        and r['active'].get(x['document'])==x['sha'] and _hash(x['challenge']) for x in citations)
+        and len({x['document'] for x in citations})==2 and len({x['sha'] for x in citations})==2
+        and _exact(negative,{'challenge','refused'}) and negative['refused'] is True
+        and _hash(negative['challenge']) and len({x['challenge'] for x in citations}|{negative['challenge']})==3)
     _need(independently_verify(deepcopy(r),deepcopy(first),deepcopy(c)) is True)
     current()
     # No token, socket, command, approval credential, native handler or write
