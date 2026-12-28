@@ -35,7 +35,8 @@ def review_owner_attachment(request, owner_pin, witnesses, *, observe,
     """Attach only via an existing authenticated owner-session resolver.
 
     owner_pin is independently pinned current principal/host/resolver/permission
-    identity, never a secret or a capability. attest_owner supplies a current
+    identity, never a secret or a capability. The separately verified owner
+    receipt binds both exact witness queries as well as the candidate. attest_owner supplies a current
     separately authorized receipt; verify_owner authenticates that receipt
     against the actual live owner and approved read scope. The resolver must
     reauthenticate the exact receipt at its own entry, keep authority current
@@ -99,7 +100,7 @@ def _review(request,owner_pin,witnesses,*,observe,candidate_identity,candidate_c
             need(req==r and live(candidate) and observe()==snapshot and live(candidate))
             stock=deepcopy(snapshot);identity=deepcopy(candidate)
             binding={'owner':deepcopy(owner),'review_id':r['review_id'],'request_sha':digest(r),
-                     'candidate_sha':digest(candidate),'app_instance':r['cohort']['app']['instance'],
+                     'candidate_sha':digest(candidate),'witness_sha':digest(w),'app_instance':r['cohort']['app']['instance'],
                      'dataset':r['dataset'],'endpoint':r['endpoint'],'scope':'existing_read_only',
                      'write_enabled':False,'credential_changed':False}
             receipt=deepcopy(attest_owner(deepcopy(binding)))
@@ -167,7 +168,7 @@ def _review(request,owner_pin,witnesses,*,observe,candidate_identity,candidate_c
 
         def final_verify(req,snapshot,evidence):
             current()
-            ok=verify_evidence(req,snapshot,evidence) is True
+            ok=verify_evidence(req,snapshot,evidence,deepcopy(binding),deepcopy(receipt),deepcopy(w)) is True
             current()
             return ok
 

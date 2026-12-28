@@ -11,13 +11,14 @@ from ragbridge import restart_owner_attachment as a
 
 class AttachmentTests(unittest.TestCase):
     def fixture(self, *, bad_owner=False, refuse=False, bad_session=False,
-                wrong_scope=False, revoke=False, retire=False, resolver_error=False, retire_owner=False, revoke_owner_at=None):
+                wrong_scope=False, revoke=False, retire=False, resolver_error=False, retire_owner=False, revoke_owner_at=None, witness_rename=False, receipt_log=None, replay=None):
         r,s,c=example()
         owner={k:digest(k) for k in ('principal','host','resolver','permission')}
         identity={k:v for k,v in c.items() if k not in ('citations','wrong_scope')}
         calls=[];gate=BootQueryGate();scope=None;owner_valid=True;session_checks=0
         witnesses=[{'query':f'Invented heading {i}','sha256':v}
                    for i,v in enumerate(list(r['active'].values())[:2])]
+        if witness_rename:witnesses[0]['query']='Changed invented heading'
         lookup={x['query']:x['sha256'] for x in witnesses}
         ordinary={'jsonrpc':'2.0','id':'ordinary','method':'tools/call','params':{}}
 
@@ -58,9 +59,11 @@ class AttachmentTests(unittest.TestCase):
         def attest(binding):
             nonlocal scope
             calls.append('attest')
+            if replay is not None:return copy.deepcopy(replay)
             scope=copy.deepcopy(binding)
             receipt={'binding':copy.deepcopy(binding),'attestation':digest('independent owner receipt')}
             if bad_owner:receipt['binding']['owner']['principal']=digest('foreign principal')
+            if receipt_log is not None:receipt_log.update(copy.deepcopy(receipt))
             return receipt
         def verify(binding,receipt):
             return owner_valid and not refuse and receipt=={'binding':binding,'attestation':digest('independent owner receipt')}
@@ -70,9 +73,10 @@ class AttachmentTests(unittest.TestCase):
             if resolver_error:raise RuntimeError('synthetic confidential resolver detail')
             try:yield Session(binding)
             finally:calls.append('closed')
-        def independently_verify_evidence(req,snap,evidence):
+        def independently_verify_evidence(req,snap,evidence,binding,receipt,queries):
             calls.append('verified-evidence')
-            return (evidence['candidate_instance']==identity['candidate_instance']
+            return (binding==receipt['binding'] and binding['witness_sha']==a.digest(queries)
+                    and queries==witnesses and evidence['candidate_instance']==identity['candidate_instance']
                     and len(evidence['citations'])==2 and evidence['wrong_scope']['refused'] is True
                     and not gate.admit(ordinary))
         def run():
@@ -151,3 +155,11 @@ class AttachmentTests(unittest.TestCase):
                 with self.assertRaises(ValueError):run()
                 self.assertNotIn('unauthorized-read',calls)
                 self.assertEqual(calls[-1],'closed')
+
+    def test_changed_witness_text_cannot_reuse_same_source_owner_receipt(self):
+        first={}
+        run,*_=self.fixture(receipt_log=first)
+        self.assertFalse(run()['activation_authorized'])
+        run,calls,*_=self.fixture(witness_rename=True,replay=first)
+        with self.assertRaises(ValueError):run()
+        self.assertEqual(calls,['attest'])
