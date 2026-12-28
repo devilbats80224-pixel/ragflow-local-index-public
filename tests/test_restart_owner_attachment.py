@@ -1,0 +1,132 @@
+"""Synthetic current owner resolver contract; no live resources."""
+import copy
+import json
+import unittest
+from contextlib import contextmanager
+
+from ragbridge.frozen_incumbent import BootQueryGate
+from test_restart_registration_review import example,digest
+from ragbridge import restart_owner_attachment as a
+
+
+class AttachmentTests(unittest.TestCase):
+    def fixture(self, *, bad_owner=False, refuse=False, bad_session=False,
+                wrong_scope=False, revoke=False, retire=False, resolver_error=False):
+        r,s,c=example()
+        owner={k:digest(k) for k in ('principal','host','resolver','permission')}
+        identity={k:v for k,v in c.items() if k not in ('citations','wrong_scope')}
+        calls=[];gate=BootQueryGate();scope=None
+        witnesses=[{'query':f'Invented heading {i}','sha256':v}
+                   for i,v in enumerate(list(r['active'].values())[:2])]
+        lookup={x['query']:x['sha256'] for x in witnesses}
+        ordinary={'jsonrpc':'2.0','id':'ordinary','method':'tools/call','params':{}}
+
+        class Session:
+            def __init__(self,binding):
+                self.binding=copy.deepcopy(binding)
+                if bad_session:self.binding['dataset']='b'*32
+            def current(self,binding):
+                return self.binding==binding and not (revoke and 'catalog' in calls)
+            def catalog(self):
+                calls.append('catalog')
+                return [{'id':f'{n:032x}','ingestion_status':'COMPLETED' if n!=34 else 'FAIL',
+                         'chunk_count':1 if n!=34 else 0} for n in range(1,35)]
+            def original(self,doc):
+                calls.append(doc)
+                return f'document-{int(doc,16)}'.encode()
+            def startup_query(self,request):
+                def served(q):
+                    self_test.assertTrue(gate.admit(q))
+                    self_test.assertFalse(gate.admit(q))
+                    self_test.assertFalse(gate.admit(ordinary))
+                    if 'source_root' in q['params']['arguments']:
+                        calls.append('wrong-scope')
+                        if wrong_scope:return {'id':q['id'],'result':{'isError':False}}
+                        return {'id':q['id'],'error':{'code':-32602}}
+                    calls.append('citation')
+                    return {'id':q['id'],'result':{'content':[{'text':json.dumps(
+                        {'indexed_current_notes':22,'results':[{'sha256':lookup[q['params']['arguments']['query']]}]})}]}}
+                return gate.once(request,served)
+
+        self_test=self
+        def attest(binding):
+            nonlocal scope
+            calls.append('attest')
+            scope=copy.deepcopy(binding)
+            receipt={'binding':copy.deepcopy(binding),'attestation':digest('independent owner receipt')}
+            if bad_owner:receipt['binding']['owner']['principal']=digest('foreign principal')
+            return receipt
+        def verify(binding,receipt):
+            return not refuse and receipt=={'binding':binding,'attestation':digest('independent owner receipt')}
+        @contextmanager
+        def resolver(binding,receipt):
+            calls.append('resolve')
+            if resolver_error:raise RuntimeError('synthetic confidential resolver detail')
+            try:yield Session(binding)
+            finally:calls.append('closed')
+        def independently_verify_evidence(req,snap,evidence):
+            calls.append('verified-evidence')
+            return (evidence['candidate_instance']==identity['candidate_instance']
+                    and len(evidence['citations'])==2 and evidence['wrong_scope']['refused'] is True
+                    and not gate.admit(ordinary))
+        def run():
+            def observe():
+                snapshot=copy.deepcopy(s)
+                if retire and 'attest' in calls:snapshot['owner_count']=1
+                return snapshot
+            return a.review_owner_attachment(r,owner,witnesses,observe=observe,
+                candidate_identity=lambda:copy.deepcopy(identity),
+                candidate_current=lambda v:v==identity and not gate.admit(ordinary),
+                attest_owner=attest,verify_owner=verify,resolve_existing_readonly=resolver,
+                verify_evidence=independently_verify_evidence)
+        return run,calls,gate,ordinary
+
+    def test_current_owner_readonly_attachment_reviews_and_closes(self):
+        run,calls,gate,ordinary=self.fixture()
+        result=run()
+        self.assertFalse(result['activation_authorized'])
+        self.assertFalse(result['write_enabled'])
+        self.assertEqual(result['active_count'],22)
+        self.assertEqual(calls[:3],['attest','resolve','catalog'])
+        self.assertEqual(calls.count('catalog'),2)
+        self.assertEqual(calls.count('citation'),2)
+        self.assertEqual(calls.count('wrong-scope'),1)
+        self.assertEqual(calls.count('closed'),1)
+        self.assertEqual(calls[-1],'closed')
+        self.assertFalse(gate.admit(ordinary))
+
+    def test_foreign_owner_or_unapproved_attestation_never_resolves(self):
+        for case in ({'bad_owner':True},{'refuse':True}):
+            with self.subTest(case=case):
+                run,calls,*_=self.fixture(**case)
+                with self.assertRaises(ValueError):run()
+                self.assertEqual(calls,['attest'])
+
+    def test_foreign_session_is_closed_without_native_inputs(self):
+        run,calls,*_=self.fixture(bad_session=True)
+        with self.assertRaises(ValueError):run()
+        self.assertEqual(calls,['attest','resolve','closed'])
+
+    def test_session_retired_in_catalog_is_closed_without_originals(self):
+        run,calls,*_=self.fixture(revoke=True)
+        with self.assertRaises(ValueError):run()
+        self.assertEqual(calls,['attest','resolve','catalog','closed'])
+
+    def test_wrong_scope_is_rejected_and_candidate_unpublished(self):
+        run,calls,gate,ordinary=self.fixture(wrong_scope=True)
+        with self.assertRaises(ValueError):run()
+        self.assertEqual(calls[-1],'closed')
+        self.assertNotIn('verified-evidence',calls)
+        self.assertFalse(gate.admit(ordinary))
+
+    def test_stock_change_during_attestation_prevents_resolution(self):
+        run,calls,*_=self.fixture(retire=True)
+        with self.assertRaises(ValueError):run()
+        self.assertEqual(calls,['attest'])
+
+    def test_unexpected_resolver_error_is_sanitized(self):
+        run,calls,*_=self.fixture(resolver_error=True)
+        with self.assertRaisesRegex(ValueError,'^existing authenticated read-only restart attachment held$') as caught:
+            run()
+        self.assertNotIn('synthetic confidential',str(caught.exception))
+        self.assertEqual(calls,['attest','resolve'])
