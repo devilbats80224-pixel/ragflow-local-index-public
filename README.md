@@ -174,3 +174,31 @@ current-search results.
    the independently bootable same-endpoint read rollback, then verify
    its real readback. Refuse to overwrite an externally changed registration.
    The one-shot formal write grant remains separate and out of this mode.
+
+
+### Same-owner restart-specific read-only review (not activation)
+
+The existing one-shot stopped-cohort release must not adopt new running
+instances, and the existing degraded registration recovery is not a generic
+transport-failure fallback. For a separately reviewed read-only candidate over
+the already running exact cohort, `ragbridge.restart_registration_review`
+checks the currently published three registration receipts (SHA and inode),
+the immutable seven-role cohort and independently observed current instances,
+the precise active/retained catalog and durable intent-journal pin, no incumbent
+listener/writer or unresolved intent, and a new isolated candidate identity.
+The independent owner admission check precedes every native read, including
+collection of the citation evidence. It invokes only existing caller-supplied authenticated inventory and exact
+original read callbacks through the existing generation projection verifier.
+No unlisted document is retrieved; the original bytes never leave this process.
+Only a current private candidate with two distinct fresh source-bound citations,
+wrong-scope refusal and independent provenance verification can produce a
+review summary. Current stock and candidate custody are rechecked around the
+readbacks and independently verified proof.
+
+The controller must supply real current authority and independently pinned
+evidence; fixture assertions and historical receipts cannot provide it.
+This review is not a service, installer, activation command, grant, or registry
+edit. Its result explicitly grants neither activation nor write permission.
+Production candidate staging, registration activation, exact native readback
+and backout require separate approval and owner-supervisor review. An
+unavailable or changed predecessor remains held rather than falling back.
