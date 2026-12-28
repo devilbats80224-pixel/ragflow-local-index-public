@@ -202,3 +202,20 @@ edit. Its result explicitly grants neither activation nor write permission.
 Production candidate staging, registration activation, exact native readback
 and backout require separate approval and owner-supervisor review. An
 unavailable or changed predecessor remains held rather than falling back.
+
+
+`ragbridge.restart_owner_attachment` is the executable owner-supervised
+read-only evidence adapter for that review. It binds an independently approved
+current principal/host/resolver/permission to the existing app instance and
+exact candidate, and refuses before calling a resolver unless the live
+owner's separately authorized attestation is authenticated. The resolver
+returns an existing restricted, context-managed owner read session, not a
+credential or generic transport. The adapter reuses the original projection
+and native citation verifier and requires the candidate's existing private
+prepublication challenge route. All native inputs follow admission, every read
+is current-scoped, and the session closes even on refusal. Unknown adapter
+errors have a closed message rather than leaking transport details. There is
+no credential lookup, launch or registration function; the real trusted
+supervisor must provide the authorized existing capability and prove actual
+candidate and stock identity. Synthetic test sessions are not production
+authority. Successful review does not publish, activate or grant writes.
