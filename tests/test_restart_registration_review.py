@@ -194,3 +194,51 @@ class RestartRegistrationReview(unittest.TestCase):
             return copy.deepcopy(s)
         with self.assertRaises(ValueError):
             self.run_review(r,s,c,monitor=monitor,active_current=lambda _:live,verified=verify)
+
+    def test_existing_prepublication_query_gate_and_citation_verifier_interoperate(self):
+        # Existing public gate and native citation verifier, with invented
+        # in-process source/read response only. Never call publish or a socket.
+        import json
+        from ragbridge.frozen_incumbent import BootQueryGate
+        from ragbridge.owner_generation_guard import native_attested_citations
+        for wrong_scope_accepted in (False,True):
+            with self.subTest(wrong_scope_accepted=wrong_scope_accepted):
+                r,s,c=example();gate=BootQueryGate();observed=[];evidence={}
+                selected=list(r['active'].items())[:2]
+                graph={path:{'id':row['document'],'sha256':row['digest']}
+                       for path,row in r['active_manifest'].items()}
+                witnesses=[{'query':f'Invented heading {n}','sha256':v}
+                           for n,(_,v) in enumerate(selected,1)]
+                source_by_query={w['query']:entry for w,entry in zip(witnesses,selected)}
+                foreign={'jsonrpc':'2.0','id':'unrelated','method':'tools/call','params':{}}
+                self.assertFalse(gate.admit(foreign))
+                def fictional_reader(request):
+                    self.assertFalse(gate.admit(foreign))
+                    self.assertTrue(gate.admit(request),'actual exact one-shot query gate')
+                    self.assertFalse(gate.admit(request),'same startup challenge consumed')
+                    args=request['params']['arguments'];observed.append(request['id'])
+                    if 'source_root' in args:
+                        evidence['wrong_scope']={'challenge':request['id'],'refused':not wrong_scope_accepted}
+                        if not wrong_scope_accepted:
+                            return {'id':request['id'],'error':{'code':-32602}}
+                        return {'id':request['id'],'result':{'isError':False}}
+                    doc,sha=source_by_query[args['query']]
+                    evidence.setdefault('citations',[]).append({'document':doc,'sha':sha,'challenge':request['id']})
+                    return {'id':request['id'],'result':{'content':[{'text':json.dumps(
+                        {'indexed_current_notes':22,'results':[{'sha256':sha}]})}]}}
+                def readback():
+                    self.assertTrue(native_attested_citations(graph,witnesses,
+                        lambda request:gate.once(request,fictional_reader)))
+                    self.assertFalse(gate.admit(foreign))
+                    return dict(c,**evidence)
+                def independent_verify(req,snapshot,result):
+                    return len(observed)==3 and len(set(observed))==3 and evidence=={
+                        k:result[k] for k in ('citations','wrong_scope')} and not gate.admit(foreign)
+                if wrong_scope_accepted:
+                    with self.assertRaises(ValueError):
+                        self.run_review(r,s,c,readback=readback,verified=independent_verify)
+                else:
+                    result=self.run_review(r,s,c,readback=readback,verified=independent_verify)
+                    self.assertFalse(result['activation_authorized'])
+                self.assertFalse(gate.admit(foreign),'candidate remains unpublished')
+                self.assertEqual(len(observed),3)
