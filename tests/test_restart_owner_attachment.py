@@ -11,11 +11,11 @@ from ragbridge import restart_owner_attachment as a
 
 class AttachmentTests(unittest.TestCase):
     def fixture(self, *, bad_owner=False, refuse=False, bad_session=False,
-                wrong_scope=False, revoke=False, retire=False, resolver_error=False):
+                wrong_scope=False, revoke=False, retire=False, resolver_error=False, retire_owner=False, revoke_owner_at=None):
         r,s,c=example()
         owner={k:digest(k) for k in ('principal','host','resolver','permission')}
         identity={k:v for k,v in c.items() if k not in ('citations','wrong_scope')}
-        calls=[];gate=BootQueryGate();scope=None
+        calls=[];gate=BootQueryGate();scope=None;owner_valid=True;session_checks=0
         witnesses=[{'query':f'Invented heading {i}','sha256':v}
                    for i,v in enumerate(list(r['active'].values())[:2])]
         lookup={x['query']:x['sha256'] for x in witnesses}
@@ -26,15 +26,21 @@ class AttachmentTests(unittest.TestCase):
                 self.binding=copy.deepcopy(binding)
                 if bad_session:self.binding['dataset']='b'*32
             def current(self,binding):
+                nonlocal owner_valid,session_checks
+                session_checks+=1
+                if session_checks==revoke_owner_at:owner_valid=False
                 return self.binding==binding and not (revoke and 'catalog' in calls)
             def catalog(self):
                 calls.append('catalog')
+                if not owner_valid:calls.append('unauthorized-read')
                 return [{'id':f'{n:032x}','ingestion_status':'COMPLETED' if n!=34 else 'FAIL',
                          'chunk_count':1 if n!=34 else 0} for n in range(1,35)]
             def original(self,doc):
                 calls.append(doc)
+                if not owner_valid:calls.append('unauthorized-read')
                 return f'document-{int(doc,16)}'.encode()
             def startup_query(self,request):
+                if not owner_valid:calls.append('unauthorized-read')
                 def served(q):
                     self_test.assertTrue(gate.admit(q))
                     self_test.assertFalse(gate.admit(q))
@@ -57,7 +63,7 @@ class AttachmentTests(unittest.TestCase):
             if bad_owner:receipt['binding']['owner']['principal']=digest('foreign principal')
             return receipt
         def verify(binding,receipt):
-            return not refuse and receipt=={'binding':binding,'attestation':digest('independent owner receipt')}
+            return owner_valid and not refuse and receipt=={'binding':binding,'attestation':digest('independent owner receipt')}
         @contextmanager
         def resolver(binding,receipt):
             calls.append('resolve')
@@ -71,7 +77,9 @@ class AttachmentTests(unittest.TestCase):
                     and not gate.admit(ordinary))
         def run():
             def observe():
+                nonlocal owner_valid
                 snapshot=copy.deepcopy(s)
+                if retire_owner and 'attest' in calls:owner_valid=False
                 if retire and 'attest' in calls:snapshot['owner_count']=1
                 return snapshot
             return a.review_owner_attachment(r,owner,witnesses,observe=observe,
@@ -130,3 +138,16 @@ class AttachmentTests(unittest.TestCase):
             run()
         self.assertNotIn('synthetic confidential',str(caught.exception))
         self.assertEqual(calls,['attest','resolve'])
+
+    def test_owner_revoked_by_stock_observer_before_resolver(self):
+        run,calls,*_=self.fixture(retire_owner=True)
+        with self.assertRaises(ValueError):run()
+        self.assertEqual(calls,['attest'])
+
+    def test_owner_revoked_by_session_check_never_reaches_native_read(self):
+        for cutoff in range(1,25):
+            with self.subTest(cutoff=cutoff):
+                run,calls,*_=self.fixture(revoke_owner_at=cutoff)
+                with self.assertRaises(ValueError):run()
+                self.assertNotIn('unauthorized-read',calls)
+                self.assertEqual(calls[-1],'closed')

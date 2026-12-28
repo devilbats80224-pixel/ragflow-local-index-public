@@ -38,7 +38,8 @@ def review_owner_attachment(request, owner_pin, witnesses, *, observe,
     identity, never a secret or a capability. attest_owner supplies a current
     separately authorized receipt; verify_owner authenticates that receipt
     against the actual live owner and approved read scope. The resolver must
-    return a context-managed existing read-only session bound to this exact
+    reauthenticate the exact receipt at its own entry, keep authority current
+    in each read, and return a context-managed existing read-only session bound to this exact
     receipt (binding/current/catalog/original/startup_query). It receives no
     caller credential, can issue no credential, and may not start anything.
     The private supervisor must keep the exclusive candidate/current-owner
@@ -72,14 +73,21 @@ def _review(request,owner_pin,witnesses,*,observe,candidate_identity,candidate_c
     witness_docs={x['query']:(next(k for k,v in active.items() if v==x['sha256']),x['sha256']) for x in w}
     session=None;binding=None;receipt=None;stock=None;identity=None;valid=True
 
+    def owner_current():
+        # Before the independent attestation there is no resolver or native
+        # access. After it, owner custody is mandatory even while session is
+        # absent; native context checks may themselves observe revocation.
+        return receipt is None or (receipt['binding']==binding
+            and verify_owner(deepcopy(binding),deepcopy(receipt)) is True)
+
     def live(candidate):
         nonlocal valid
         try:
-            valid=(valid and candidate_current(deepcopy(candidate)) is True
-                   and (session is None or
-                        session.binding==binding and verify_owner(deepcopy(binding),deepcopy(receipt)) is True
-                        and session.current(deepcopy(binding)) is True and session.binding==binding)
-                   and candidate_current(deepcopy(candidate)) is True)
+            valid=(valid and owner_current() and candidate_current(deepcopy(candidate)) is True
+                   and owner_current() and (session is None or
+                        session.binding==binding and session.current(deepcopy(binding)) is True
+                        and session.binding==binding and owner_current())
+                   and candidate_current(deepcopy(candidate)) is True and owner_current())
             return valid
         except BaseException:
             valid=False
