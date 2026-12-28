@@ -42,7 +42,7 @@ class RestartRegistrationReview(unittest.TestCase):
                               authorize=lambda:True,receipt_out=lambda *a:calls.append(a) or digest('receipt'))
         self.assertEqual(calls,[],'original one-shot gate never adopts current running instances')
 
-    def run_review(self, request, snapshot, candidate, *, trusted=True, monitor=None, active_current=None, rows=None, original=None, admitted=True, readback=None):
+    def run_review(self, request, snapshot, candidate, *, trusted=True, monitor=None, active_current=None, rows=None, original=None, admitted=True, readback=None, verified=None):
         identity={k:v for k,v in candidate.items() if k not in ('citations','wrong_scope')}
         return review.review_restart(request, observe=monitor or (lambda:copy.deepcopy(snapshot)),
             candidate_identity=lambda:copy.deepcopy(identity),
@@ -50,7 +50,7 @@ class RestartRegistrationReview(unittest.TestCase):
             candidate_current=active_current or (lambda evidence:evidence==identity),
             native_catalog=rows or (lambda:[{'id':f'{n:032x}','ingestion_status':'COMPLETED' if n!=34 else 'FAIL','chunk_count':1 if n!=34 else 0} for n in range(1,35)]),
             native_original=original or (lambda document:f'document-{int(document,16)}'.encode()),
-            independently_admit=lambda *_:admitted, independently_verify=lambda *_:trusted)
+            independently_admit=lambda *_:admitted, independently_verify=verified or (lambda *_:trusted))
 
     def test_exact_synthetic_evidence_is_review_only(self):
         request,snapshot,candidate=example()
@@ -167,3 +167,30 @@ class RestartRegistrationReview(unittest.TestCase):
         foreign=copy.deepcopy(c);foreign['socket']=[1,27]
         with self.assertRaises(ValueError):
             self.run_review(r,s,c,readback=lambda:foreign)
+
+    def test_candidate_retired_by_stock_observer_before_native_read(self):
+        r,s,c=example();live=True;observations=0;reads=[]
+        def monitor():
+            nonlocal live,observations
+            observations+=1
+            if observations==4:live=False
+            return copy.deepcopy(s)
+        def catalog():
+            reads.append('inventory')
+            return []
+        with self.assertRaises(ValueError):
+            self.run_review(r,s,c,monitor=monitor,active_current=lambda _:live,rows=catalog)
+        self.assertEqual(reads,[],'candidate retirement in stock observer must hold before native access')
+
+    def test_candidate_retired_during_terminal_observation_cannot_pass(self):
+        r,s,c=example();live=True;verified=False
+        def verify(*_):
+            nonlocal verified
+            verified=True
+            return True
+        def monitor():
+            nonlocal live
+            if verified:live=False
+            return copy.deepcopy(s)
+        with self.assertRaises(ValueError):
+            self.run_review(r,s,c,monitor=monitor,active_current=lambda _:live,verified=verify)

@@ -118,8 +118,19 @@ def review_restart(request, *, observe, candidate_identity, candidate_readback, 
           and type(c['candidate_owner_count']) is int and c['candidate_owner_count']==1
           and c['published'] is False and c['writer_enabled'] is False
           and c['query_only'] is True and _zero(c['native_writes']))
+    valid=True
     def current():
-        _need(candidate_current(deepcopy(identity)) is True and check()==first)
+        # Stock observation is an external callback too. Recheck the exact
+        # candidate after it, before any native read or final review result.
+        # An observed refusal poisons this review; never recapture on restore.
+        nonlocal valid
+        try:
+            valid=(valid and candidate_current(deepcopy(identity)) is True
+                   and check()==first and candidate_current(deepcopy(identity)) is True)
+            _need(valid)
+        except BaseException:
+            valid=False
+            raise
     def inventory():
         current(); rows=native_catalog(); current()
         return rows
