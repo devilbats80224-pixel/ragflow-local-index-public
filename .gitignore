@@ -45,3 +45,8 @@
 !/tests/test_native_owner_supervisor.py
 !/ci/arm_native/owner_trial.py
 !/.github/workflows/native-owner-fixture.yml
+
+!/tests/test_relay_maintenance.py
+!/ci/relay_attach/
+!/ci/relay_attach/run.py
+!/.github/workflows/native-relay-fixture.yml

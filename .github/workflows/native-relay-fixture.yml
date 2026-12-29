@@ -1,0 +1,14 @@
+name: Native isolated relay lifecycle
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  relay:
+    name: Exact one-stdin relay attach and recovery
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Native isolated one-stdin lifecycle
+        run: PYTHONPATH=. python3 -B ci/relay_attach/run.py
