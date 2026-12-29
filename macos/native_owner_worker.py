@@ -23,7 +23,7 @@ def pinned(path,expected,limit=8388608,system=False):
 
 def main(path,digest):
     path=Path(path);bundle=path.parent;raw=pinned(path,digest,131072);plan=json.loads(raw)
-    required={'label','scope','writer_enabled','python','python_sha256','helper_sha256','worker_sha256','modules','original_release','original_release_sha256','owner_binding','cohort_plan','cohort_before','relay_restart_allowed','prior','active','retained','source_root','changed','credential_path','owner_directory','model_binary','model_sha256','model_dir','receipt_path','old_descriptor_sha256','old_descriptor_pin','installer_sha256','initial_graph','witness_source','witness_source_sha256','witnesses'}
+    required={'label','scope','writer_enabled','python','python_sha256','helper_sha256','worker_sha256','modules','original_release','original_release_sha256','owner_binding','cohort_plan','cohort_before','relay_restart_allowed','prior','active','retained','source_root','changed','credential_path','owner_directory','model_binary','model_sha256','model_dir','receipt_path','old_descriptor_sha256','old_descriptor_pin','installer_sha256','initial_graph','witness_source','witness_source_sha256','witness_paths','journal_root','journal_sha256','physical_count'}
     need(set(plan)==required and plan['writer_enabled'] is False and plan['relay_restart_allowed'] is True and plan['scope']=='existing_read_only')
     need(Path(sys.executable).resolve()==Path(plan['python']).resolve());pinned(Path(sys.executable).resolve(),plan['python_sha256'],system=True)
     need(Path(__file__).resolve()==bundle/'native_owner_worker.py');pinned(Path(__file__).resolve(),plan['worker_sha256'])
@@ -31,7 +31,7 @@ def main(path,digest):
     need(type(modules) is dict and set(modules)==actual)
     for name,sha in modules.items():pinned(bundle/name,sha)
     sys.path.insert(0,str(bundle))
-    from ragbridge.mac_owner_authority import MacLiveOwner,LABEL
+    from ragbridge.mac_owner_authority import MacLiveOwner,LABEL,JournalPin
     from ragbridge.native_owner_supervisor import cold_owner_readonly
     from ragbridge.owner_stock_readback import StockOwnerAccess
     from ragbridge.relay_maintenance import restart_exact_relay,attach_existing_relay
@@ -50,13 +50,15 @@ def main(path,digest):
     def original_independent(docs,changed,call):
         graph={p:{'id':d,'sha256':sha} for d,(p,sha,_) in docs.items()}
         witnesses=witness_fn(plan['initial_graph'],docs)
-        need(witnesses==plan['witnesses'])
+        expected=[graph[p]['sha256'] for p in plan['witness_paths']]
+        need([x['sha256'] for x in witnesses]==expected)
         return native_attested_citations(graph,witnesses,call)
+    journal=JournalPin(Path(plan['journal_root']),plan['journal_sha256'])
     cohort=r.InternalCohort(plan['cohort_plan'],authority.current)
     expected=plan['cohort_before'];need(set(expected)==set(ROLES) and cohort.observe()==expected)
     current_expected=[expected]
     def current():
-        try:return authority.current() and cohort.observe()==current_expected[0]
+        try:return authority.current() and journal.current() and cohort.observe()==current_expected[0]
         except Exception:return False
     def app():
         a=cohort.observe()['app'];return {'id':a['id'],'instance':a['instance'],'state':a['state'],'owner_user':'root','portless':True,'isolated':True}
@@ -71,7 +73,7 @@ def main(path,digest):
     def ready_receipt(current_sources):
         p=Path(plan['receipt_path']);need(p.parent==bundle and not os.path.lexists(p))
         st=r.SOCKET.lstat();need(stat.S_ISSOCK(st.st_mode) and st.st_uid==os.getuid() and not st.st_mode&0o077)
-        data={'status':'ready_current' if current_sources else 'historical_ready_current_held','pid':os.getpid(),'helper_pid':os.getppid(),'socket':[st.st_dev,st.st_ino],'stock_originals':22,'native_citations':2,'writer_enabled':False,'relay':current_expected[0]['relay']['instance']}
+        data={'status':'ready_current' if current_sources else 'historical_ready_current_held','pid':os.getpid(),'helper_pid':os.getppid(),'socket':[st.st_dev,st.st_ino],'stock_originals':22,'physical_originals':plan['physical_count'],'native_citations':2,'writer_enabled':False,'relay':current_expected[0]['relay']['instance']}
         fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
         with os.fdopen(fd,'wb') as f:f.write(json.dumps(data,sort_keys=True).encode());f.flush();os.fsync(f.fileno())
     cancelled=threading.Event()
@@ -80,7 +82,9 @@ def main(path,digest):
              credential_path=plan['credential_path'],credential_pin=tuple(binding['credential_pin']),expected_stock=binding['stock'],principal=principal,
              active=plan['active'],retained=plan['retained'],approve=authority.approve,current=lambda _:current(),stock_factory=stock_factory) as session:
         # No relay perturbation before exact 22 originals and native index readiness.
-        need(session.originals_verified()['active_originals']==22);session.ready_projection()
+        check=session.originals_verified();need(check['active_originals']==22 and check['total_originals']==plan['physical_count'])
+        rows=session.catalog();need(len(rows)==plan['physical_count'] and all(row.get('ingestion_status')=='COMPLETED' and type(row.get('chunk_count')) is int and row['chunk_count']>0 for row in rows))
+        session.ready_projection();need(journal.current())
         with existing_model(plan['model_binary'],plan['model_sha256'],plan['model_dir'],str(Path.home()),current) as embed:
             # Refuse an independently active Docker CLI pump or maintenance task.
             names=subprocess.check_output(['/bin/ps','-axo','comm='],timeout=4,text=True).splitlines()

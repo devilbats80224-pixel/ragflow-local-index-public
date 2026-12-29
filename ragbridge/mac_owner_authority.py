@@ -47,3 +47,27 @@ class MacLiveOwner:
         except Exception:return False
     def approve(self,binding):
         expected=self.plan['owner_binding'];return self.current() and json.dumps(binding,sort_keys=True)==json.dumps(expected,sort_keys=True)
+
+
+class JournalPin:
+    """Current exact immutable event journal, not historic authority."""
+    def __init__(self,root,expected_sha):
+        from .owner_event_lifecycle import EventJournal
+        self.root=Path(root);need(self.root.is_absolute() and self.root.resolve()==self.root)
+        st=self.root.lstat();need(stat.S_ISDIR(st.st_mode) and st.st_uid==os.getuid() and stat.S_IMODE(st.st_mode)==0o700)
+        self.inode=(st.st_dev,st.st_ino);before=self._pins();events=EventJournal.discover(self.root)
+        records={p.name:hashlib.sha256(private_bytes(p,1048576)).hexdigest() for p in sorted(self.root.iterdir())}
+        # Same canonical format as the original formal owner journal fingerprint.
+        encoded=json.dumps({'inode':list(self.inode),'records':records},sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()
+        need(hashlib.sha256(encoded).hexdigest()==expected_sha and EventJournal.discover(self.root)==events and self._pins()==before)
+        self.pins=before
+    def _pins(self):
+        st=self.root.lstat();need((st.st_dev,st.st_ino)==self.inode and st.st_uid==os.getuid() and stat.S_IMODE(st.st_mode)==0o700)
+        out={}
+        for p in self.root.iterdir():
+            z=p.lstat();need(stat.S_ISREG(z.st_mode) and z.st_uid==os.getuid() and not z.st_mode&0o077)
+            out[p.name]=(z.st_dev,z.st_ino,z.st_size,z.st_mtime_ns,z.st_mode)
+        return out
+    def current(self):
+        try:return self._pins()==self.pins
+        except Exception:return False

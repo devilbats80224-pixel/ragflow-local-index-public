@@ -116,7 +116,7 @@ def main(mode,path,digest,candidate_sha=None):
         while time.monotonic()<deadline:
             info=registered();need(path_matches(info) and same(descriptor,cs,record['candidate_pin']))
             if receipt.exists():
-                value=json.loads(read(receipt));need(value['status'] in ('ready_current','historical_ready_current_held') and value['stock_originals']==22 and value['native_citations']==2 and value['writer_enabled'] is False)
+                value=json.loads(read(receipt));need(value['status'] in ('ready_current','historical_ready_current_held') and value['stock_originals']==22 and value['physical_originals']==plan['physical_count'] and value['native_citations']==2 and value['writer_enabled'] is False)
                 st=socket_path.lstat();need(stat.S_ISSOCK(st.st_mode) and [st.st_dev,st.st_ino]==value['socket'] and re.search(r'^\s*pid = '+str(value['helper_pid'])+r'\s*$',info,re.M))
                 write_new(committed,json.dumps({'plan':digest,'receipt_sha256':sha(read(receipt)),'candidate_pin':record['candidate_pin']}).encode())
                 print('Original same-label reader native witnesses ready; current-source status: '+value['status']);return
