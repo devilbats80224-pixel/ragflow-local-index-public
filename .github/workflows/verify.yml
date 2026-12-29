@@ -67,6 +67,36 @@ jobs:
           status=$("$app/Contents/MacOS/ManagedOwnerPrototype" --status)
           case "$status" in notRegistered|unavailable) echo "Actual isolated OS status denied admission: $status";;
           *) echo "::error::Unexpected isolated managed status"; exit 1;; esac
+          exe="$app/Contents/MacOS/ManagedOwnerPrototype"
+          test "$("$exe" --fixture-boot enabled-current-owner-policy)" = "synthetic curatedReady"
+          test "$("$exe" --fixture-boot enabled-current-owner-invalid-policy)" = "synthetic readonlyFallback"
+          test "$("$exe" --fixture-boot enabled-invalid-owner)" = "synthetic held"
+          test "$("$exe" --fixture-boot withdrawn)" = "synthetic held"
+          test "$("$exe" --fixture-boot awaiting)" = "synthetic held"
+          echo "Exact signed synthetic bundle executable boot/fallback/withdrawn gate passed; no service registered"
+          # Same mechanism as the reviewed descriptor CAS: an exact hard-linked
+          # prior inode remains until a candidate passes. This is only a fixture
+          # file restoration, never a launchd registration/transition.
+          rollback="$RUNNER_TEMP/managed-owner-rollback-fixture"
+          mkdir -m 700 "$rollback"
+          cp "$app/Contents/Library/LaunchAgents/tw.pokadot.ragflow.g254-reader.plist" "$rollback/current.plist"
+          chmod 600 "$rollback/current.plist"
+          prior_inode=$(stat -f %i "$rollback/current.plist")
+          prior_sha=$(shasum -a256 "$rollback/current.plist" | awk '{print $1}')
+          ln "$rollback/current.plist" "$rollback/prior.plist"
+          printf 'synthetic held candidate' > "$rollback/candidate.plist"
+          mv -f "$rollback/candidate.plist" "$rollback/current.plist"
+          test "$(stat -f %i "$rollback/current.plist")" != "$prior_inode"
+          mv -f "$rollback/prior.plist" "$rollback/current.plist"
+          test "$(stat -f %i "$rollback/current.plist")" = "$prior_inode"
+          test "$(shasum -a256 "$rollback/current.plist" | awk '{print $1}')" = "$prior_sha"
+          echo "Synthetic descriptor failure restored exact prior inode and SHA; no real service touched"
+          tampered="$RUNNER_TEMP/ManagedOwnerTampered.app"
+          cp -R "$app" "$tampered"
+          printf '\n<!-- synthetic tamper -->\n' >> "$tampered/Contents/Info.plist"
+          if "$tampered/Contents/MacOS/ManagedOwnerPrototype" --fixture-boot enabled-current-owner-policy; then
+            echo "::error::Tampered bundle boot unexpectedly admitted"; exit 1
+          fi
       - name: Publish reviewed-code ARM helper artifact
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
