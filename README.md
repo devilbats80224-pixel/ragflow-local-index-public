@@ -219,3 +219,22 @@ no credential lookup, launch or registration function; the real trusted
 supervisor must provide the authorized existing capability and prove actual
 candidate and stock identity. Synthetic test sessions are not production
 authority. Successful review does not publish, activate or grant writes.
+
+`ragbridge.current_predecessor_reconciliation` verifies evidence for a
+previously completed registration that an older one-shot startup may no longer
+recognize. An independently authenticated latest predecessor binds the precise
+native publication receipt, registered publication, registration intent, and
+each of the three file replacement/readback receipts to the current SHA and
+inode roster. It checks the registration's original graph separately from the
+current graph and journal (whose causal lineage the independent verifier must
+authenticate), preserves the previous reader and scope identities, and refuses
+a live incumbent, writer, socket collision, unresolved event, or changed
+cohort. Receipt parsing is exact and never relies on filenames or timestamps
+to establish authority. A receipt cannot authorize its own authenticity.
+
+The optional reconciled review delegates to the existing owner attachment
+adapter unchanged. It cannot create a live supervisor, owner session, socket,
+reader, token, new registration, or writer. An unavailable authenticated
+current supervisor/resolver remains held even if every historical receipt
+matches. All fixture bytes and identities are invented; real receipts, source
+payloads and credentials are never included in this repository.

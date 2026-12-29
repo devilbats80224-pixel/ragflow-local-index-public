@@ -11,7 +11,7 @@ from ragbridge import restart_owner_attachment as a
 
 class AttachmentTests(unittest.TestCase):
     def fixture(self, *, bad_owner=False, refuse=False, bad_session=False,
-                wrong_scope=False, revoke=False, retire=False, resolver_error=False, retire_owner=False, revoke_owner_at=None, witness_rename=False, receipt_log=None, replay=None):
+                wrong_scope=False, revoke=False, retire=False, resolver_error=False, retire_owner=False, revoke_owner_at=None, witness_rename=False, receipt_log=None, replay=None, reviewer=a.review_owner_attachment):
         r,s,c=example()
         owner={k:digest(k) for k in ('principal','host','resolver','permission')}
         identity={k:v for k,v in c.items() if k not in ('citations','wrong_scope')}
@@ -86,7 +86,7 @@ class AttachmentTests(unittest.TestCase):
                 if retire_owner and 'attest' in calls:owner_valid=False
                 if retire and 'attest' in calls:snapshot['owner_count']=1
                 return snapshot
-            return a.review_owner_attachment(r,owner,witnesses,observe=observe,
+            return reviewer(r,owner,witnesses,observe=observe,
                 candidate_identity=lambda:copy.deepcopy(identity),
                 candidate_current=lambda v:v==identity and not gate.admit(ordinary),
                 attest_owner=attest,verify_owner=verify,resolve_existing_readonly=resolver,

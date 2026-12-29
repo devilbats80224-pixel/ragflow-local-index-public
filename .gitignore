@@ -41,3 +41,5 @@
 !/tests/test_restart_registration_review.py
 
 !/tests/test_restart_owner_attachment.py
+
+!/tests/test_current_predecessor_reconciliation.py
