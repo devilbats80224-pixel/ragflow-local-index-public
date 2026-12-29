@@ -23,7 +23,7 @@ def pinned(path,expected,limit=8388608,system=False):
 
 def main(path,digest):
     path=Path(path);bundle=path.parent;raw=pinned(path,digest,131072);plan=json.loads(raw)
-    required={'label','scope','writer_enabled','python','python_sha256','helper_sha256','worker_sha256','modules','original_release','original_release_sha256','owner_binding','cohort_plan','cohort_before','relay_restart_allowed','prior','active','retained','source_root','changed','credential_path','owner_directory','model_binary','model_sha256','model_dir','receipt_path','old_descriptor_sha256','old_descriptor_pin','installer_sha256'}
+    required={'label','scope','writer_enabled','python','python_sha256','helper_sha256','worker_sha256','modules','original_release','original_release_sha256','owner_binding','cohort_plan','cohort_before','relay_restart_allowed','prior','active','retained','source_root','changed','credential_path','owner_directory','model_binary','model_sha256','model_dir','receipt_path','old_descriptor_sha256','old_descriptor_pin','installer_sha256','initial_graph','witness_source','witness_source_sha256','witnesses'}
     need(set(plan)==required and plan['writer_enabled'] is False and plan['relay_restart_allowed'] is True and plan['scope']=='existing_read_only')
     need(Path(sys.executable).resolve()==Path(plan['python']).resolve());pinned(Path(sys.executable).resolve(),plan['python_sha256'],system=True)
     need(Path(__file__).resolve()==bundle/'native_owner_worker.py');pinned(Path(__file__).resolve(),plan['worker_sha256'])
@@ -39,11 +39,19 @@ def main(path,digest):
     from ragbridge.native_reader_service import NativeReaderService
     from ragbridge.local_socket import call
     from ragbridge.owned_cohort_recovery import ROLES
+    from ragbridge.owner_generation_guard import native_attested_citations
     authority=MacLiveOwner(plan,path,digest)
     original=Path(plan['original_release']);pinned(original,plan['original_release_sha256'])
     spec=importlib.util.spec_from_file_location('_reviewed_original_reader_release',original);need(spec is not None)
     r=importlib.util.module_from_spec(spec);spec.loader.exec_module(r)
     need(r.LABEL==LABEL and r.SOCKET==Path.home()/'.local-ragflow-reader-v1/g254-reader.sock' and not os.path.lexists(r.SOCKET))
+    witness_code=pinned(Path(plan['witness_source']),plan['witness_source_sha256'])
+    witness_fn=r.subset_program(witness_code,plan['witness_source_sha256'],{'witnesses_from_rows'},{'need':r.need})['witnesses_from_rows']
+    def original_independent(docs,changed,call):
+        graph={p:{'id':d,'sha256':sha} for d,(p,sha,_) in docs.items()}
+        witnesses=witness_fn(plan['initial_graph'],docs)
+        need(witnesses==plan['witnesses'])
+        return native_attested_citations(graph,witnesses,call)
     cohort=r.InternalCohort(plan['cohort_plan'],authority.current)
     expected=plan['cohort_before'];need(set(expected)==set(ROLES) and cohort.observe()==expected)
     current_expected=[expected]
@@ -60,10 +68,10 @@ def main(path,digest):
         fmt='{"state":{{json .State.Status}},"open_stdin":{{json .Config.OpenStdin}},"stdin_once":{{json .Config.StdinOnce}},"tty":{{json .Config.Tty}},"attach_stdin":{{json .Config.AttachStdin}},"attach_stdout":{{json .Config.AttachStdout}}}'
         streams=json.loads(subprocess.check_output(r.PREFIX+['inspect','-f',fmt,cid],env={},stderr=subprocess.DEVNULL,timeout=5))
         need(cohort.local_host());return {'id':cid,'instance':m['instance'],'streams':streams}
-    def ready_receipt():
+    def ready_receipt(current_sources):
         p=Path(plan['receipt_path']);need(p.parent==bundle and not os.path.lexists(p))
         st=r.SOCKET.lstat();need(stat.S_ISSOCK(st.st_mode) and st.st_uid==os.getuid() and not st.st_mode&0o077)
-        data={'status':'ready','pid':os.getpid(),'helper_pid':os.getppid(),'socket':[st.st_dev,st.st_ino],'stock_originals':22,'native_citations':2,'writer_enabled':False,'relay':current_expected[0]['relay']['instance']}
+        data={'status':'ready_current' if current_sources else 'historical_ready_current_held','pid':os.getpid(),'helper_pid':os.getppid(),'socket':[st.st_dev,st.st_ino],'stock_originals':22,'native_citations':2,'writer_enabled':False,'relay':current_expected[0]['relay']['instance']}
         fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
         with os.fdopen(fd,'wb') as f:f.write(json.dumps(data,sort_keys=True).encode());f.flush();os.fsync(f.fileno())
     cancelled=threading.Event()
@@ -82,7 +90,7 @@ def main(path,digest):
             def spawn(args,**kw):need(cohort.local_host() and current());return subprocess.Popen(args,env={},**kw)
             with attach_existing_relay(directory=plan['owner_directory'],label=LABEL+'.pump',docker_prefix=r.PREFIX,container_id=relay['id'],expected_instance=relay['instance'],observe=observe_relay,authorized=current,prior_client_disconnected=False,spawn=spawn) as (pump,live):
                 scope=QueryScope();thread=threading.Thread(target=relay_pump,args=(pump,scope,embed,live),daemon=True);thread.start()
-                reader=NativeReaderService(session=session,active=plan['active'],source_root=plan['source_root'],original_mcp=r.pure_reader()['mcp'],original_independent=r.independent,changed=frozenset(plan['changed']),query_scope=scope)
+                reader=NativeReaderService(session=session,active=plan['active'],source_root=plan['source_root'],original_mcp=r.pure_reader()['mcp'],original_independent=original_independent,changed=frozenset(plan['changed']),query_scope=scope)
                 reader.prepublish()
                 def monitor():
                     while not cancelled.wait(1):
@@ -90,7 +98,7 @@ def main(path,digest):
                 threading.Thread(target=monitor,daemon=True).start()
                 def verify_socket():
                     try:
-                        _,_,docs=reader.snapshot();need(r.independent(docs,reader.changed,lambda req:call(r.SOCKET,req)) is True);need(current());ready_receipt()
+                        ready_current=reader.finish_socket_witnesses(lambda req:call(r.SOCKET,req));need(current());ready_receipt(ready_current)
                     except Exception:cancelled.set()
                 reader.serve(r.SOCKET,cancelled,lambda:threading.Thread(target=verify_socket,daemon=True).start())
                 need(not os.path.lexists(r.SOCKET))
