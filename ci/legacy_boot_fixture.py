@@ -37,7 +37,9 @@ def main(exe,root):
     def spawn(status,p):
         return subprocess.Popen([sys.executable,'-B',__file__,'--child',str(exe),str(plan),status,p],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
     def ready(proc,wanted):
-        need(select.select([proc.stdout],[],8)[0] and proc.stdout.readline().strip()==wanted,'synthetic actual boot readiness')
+        readable, _, _ = select.select([proc.stdout], [], [], 8)
+        actual = proc.stdout.readline().strip() if readable else 'timeout'
+        need(actual == wanted, f'synthetic actual boot readiness: expected {wanted}; actual {actual}')
     def stop(proc):
         proc.stdin.close();need(proc.wait(timeout=8)==0,'synthetic prior owner graceful release')
     incumbent=spawn('enabled','b'*64)
