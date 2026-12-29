@@ -68,3 +68,14 @@
 !/tests/test_existing_python_runtime.py
 
 !/ci/arm_native/fixture_embedding.py
+
+!/ci/curated_original/
+!/ci/curated_original/internal_event_scheduler.py
+!/ci/curated_original/internal_event_catalog.py
+!/ci/curated_original/internal_event_owner_wiring.py
+!/ci/curated_original/internal_event_native_boundary.py
+!/ci/curated_original/internal_event_native_readview.py
+!/ci/curated_original/internal_event_relay.py
+!/ci/curated_original/internal_event_cold_runtime.py
+
+!/ci/arm_native/curated_trial.py
