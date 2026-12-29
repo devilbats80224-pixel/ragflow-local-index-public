@@ -93,7 +93,10 @@ def bind_live(authority, independent_rollback, inputs):
     """
     from .mac_curated_authority import MacBoundedCuratedOwner
     need(type(authority) is MacBoundedCuratedOwner and authority.current())
-    # There is no supported independent active fallback provider in this release.
-    # Keep this explicitly unimplemented instead of accepting a caller callback.
-    # The original same-label read-only owner can continue separately unchanged.
-    raise ScopeHold('independent actual active rollback provider unavailable')
+    from .curated_rehearsal_provider import MacStandbyRehearsal
+    need(type(independent_rollback) is MacStandbyRehearsal and independent_rollback.authority is authority and independent_rollback.current())
+    # Source construction performs actual native archive proof before any owner
+    # scheduler may be returned. It does not publish or run that scheduler.
+    native=_construct(authority.plan['curated_scope'],inputs)
+    need(authority.current() and independent_rollback.current())
+    return native
