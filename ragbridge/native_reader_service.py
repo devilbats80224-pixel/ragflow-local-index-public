@@ -32,6 +32,7 @@ class NativeReaderService:
         self.session=session;self.active=active;self.source_root=source_root;self.original_mcp=original_mcp
         self.independent=original_independent;self.changed=changed;self.query_scope=query_scope;self.published=False
         self.gate=BootQueryGate();self.historical_docs=None;self.booted=False
+        self.active_graph_sha=hashlib.sha256(json.dumps({p:{'id':r['document'],'sha256':r['digest']} for p,r in active.items()},sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
         self.pin=hashlib.sha256(json.dumps(active,sort_keys=True).encode()).hexdigest()
 
     def snapshot(self):
@@ -47,7 +48,12 @@ class NativeReaderService:
         need(self.session._live() is True)
         def retrieve(dataset,documents,query):
             with self.query_scope.request(query):return self.session.retrieve(dataset,documents,query)
-        return self.original_mcp(request,retrieve,self.historical_snapshot if historical else self.snapshot)
+        reply=self.original_mcp(request,retrieve,self.historical_snapshot if historical else self.snapshot)
+        result=reply.get('result',{}) if isinstance(reply,dict) else {}
+        if request.get('method')=='tools/call' and isinstance(result,dict) and not result.get('isError') and isinstance(result.get('content'),list):
+            item=result['content'][0];data=json.loads(item['text']);need(data.get('indexed_current_notes')==22)
+            data['active_graph_sha']=self.active_graph_sha;item['text']=json.dumps(data,ensure_ascii=False)
+        return reply
 
     def prepublish(self):
         need(not self.published and self.session.originals_verified()['active_originals']==22)

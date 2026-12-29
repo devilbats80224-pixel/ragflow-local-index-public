@@ -2,7 +2,7 @@
 Do not invoke --install without separately approved same-label local maintenance.
 The old inactive descriptor remains an exact inode rollback, not a claim it boots.
 """
-import hashlib,json,os,plistlib,re,stat,subprocess,sys,time
+import hashlib,json,os,plistlib,re,socket,stat,struct,subprocess,sys,time
 from pathlib import Path
 LABEL='tw.pokadot.ragflow.g254-reader'
 
@@ -51,6 +51,13 @@ def main(mode,path,digest,candidate_sha=None):
     bundle=path.parent;helper=bundle/'owner-approval';worker=bundle/'native_owner_worker.py'
     need(plan['label']==LABEL and plan['scope']=='existing_read_only' and plan['writer_enabled'] is False and plan['relay_restart_allowed'] is True)
     need(sha(read(helper,8388608))==plan['helper_sha256'] and sha(read(worker,8388608))==plan['worker_sha256'] and sha(read(Path(__file__).resolve(),8388608))==plan['installer_sha256'])
+    # Exact reviewed package, never import mutable or unlisted local modules.
+    modules=plan['modules'];need(set(modules)=={str(p.relative_to(bundle)) for p in (bundle/'ragbridge').glob('*.py')})
+    for name,expected in modules.items():need(sha(read(bundle/name,8388608))==expected)
+    sys.path.insert(0,str(bundle))
+    from ragbridge.registered_peer_rebind import apply as rebind,rollback as rebind_rollback,NAMES,pin as rebind_pin,read as rebind_read
+    rebind_base=Path(plan['registered_base']);rebind_tx=bundle/'registered-rebind'
+    need(rebind_base.is_absolute() and rebind_base.resolve()==rebind_base and set(plan['registered_expected'])==set(NAMES))
     descriptor=Path.home()/'Library/LaunchAgents'/f'{LABEL}.plist'
     socket_path=Path.home()/'.local-ragflow-reader-v1/g254-reader.sock'
     backup=descriptor.parent/('.'+LABEL+'.rollback-'+digest)
@@ -63,7 +70,10 @@ def main(mode,path,digest,candidate_sha=None):
         except subprocess.CalledProcessError:return ''
     def no_pid(info):return not re.search(r'^\s*pid = [0-9]+\s*$',info,re.M)
     def path_matches(info):return str(descriptor) in re.findall(r'^\s*path = (.+?)\s*$',info,re.M)
+    def registered_preflight():
+        return all({'sha':sha(rebind_read(rebind_base/name)),'pin':rebind_pin(rebind_base/name)}==plan['registered_expected'][k] for k,name in NAMES.items())
     def restore(record):
+        if rebind_tx.exists():need(rebind_rollback(rebind_base,rebind_tx,plan['registered_expected']))
         need(record['plan']==digest and record['prior_sha']==plan['old_descriptor_sha256'] and record['prior_pin']==plan['old_descriptor_pin'])
         if same(descriptor,record['candidate_sha'],record['candidate_pin']):
             info=registered();need(not info or path_matches(info))
@@ -93,6 +103,7 @@ def main(mode,path,digest,candidate_sha=None):
     if mode=='--rollback':
         need(transaction.exists());restore(json.loads(read(transaction)));return
     need(same(descriptor,plan['old_descriptor_sha256'],plan['old_descriptor_pin']) and not os.path.lexists(socket_path))
+    need(registered_preflight())
     old=read(descriptor);candidate=candidate_descriptor(old,helper,path,digest);cs=sha(candidate)
     if mode=='--preview':
         need(no_pid(registered()) and path_matches(registered()))
@@ -118,6 +129,20 @@ def main(mode,path,digest,candidate_sha=None):
             if receipt.exists():
                 value=json.loads(read(receipt));need(value['status'] in ('ready_current','historical_ready_current_held') and value['stock_originals']==22 and value['physical_originals']==plan['physical_count'] and value['native_citations']==2 and value['writer_enabled'] is False)
                 st=socket_path.lstat();need(stat.S_ISSOCK(st.st_mode) and [st.st_dev,st.st_ino]==value['socket'] and re.search(r'^\s*pid = '+str(value['helper_pid'])+r'\s*$',info,re.M))
+                # Independent current peer readback using the original strict macOS UID/PID checks.
+                with socket.socket(socket.AF_UNIX) as peer:
+                    peer.settimeout(3);peer.connect(str(socket_path))
+                    credentials=peer.getsockopt(0,1,256);remote=peer.getsockopt(0,2,4)
+                    need(len(credentials)>=8 and struct.unpack_from('=I',credentials,4)[0]==os.getuid() and len(remote)==4 and struct.unpack('=i',remote)[0]==value['pid'])
+                def rebind_authority():
+                    try:return same(descriptor,cs,record['candidate_pin']) and re.search(r'^\s*pid = '+str(value['helper_pid'])+r'\s*$',registered(),re.M) is not None and [socket_path.lstat().st_dev,socket_path.lstat().st_ino]==value['socket']
+                    except Exception:return False
+                need(rebind_authority() and registered_preflight())
+                rebind(rebind_base,rebind_tx,plan['registered_expected'],plan['registered_previous_peer'],[value['socket'][0],value['socket'][1],value['pid']],rebind_authority)
+                # Actual existing stdio wrapper must still expose its original one read tool.
+                req={'jsonrpc':'2.0','id':'local-rebind-proof','method':'tools/list','params':{}}
+                reply=subprocess.run([str(rebind_base/NAMES['wrapper'])],input=(json.dumps(req)+'\n').encode(),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env={},check=True,timeout=12).stdout
+                data=json.loads(reply);need(data['id']==req['id'] and len(data['result']['tools'])==1 and data['result']['tools'][0]['name']=='search_curated_memory' and rebind_authority())
                 write_new(committed,json.dumps({'plan':digest,'receipt_sha256':sha(read(receipt)),'candidate_pin':record['candidate_pin']}).encode())
                 print('Original same-label reader native witnesses ready; current-source status: '+value['status']);return
             if no_pid(info):raise ValueError('approved helper exited before native readiness')
