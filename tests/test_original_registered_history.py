@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 import sys
 import hashlib
+import tempfile
+import shutil
 import unittest
 import test_owner_failed_parse_retry as f
 import test_owner_terminal_repair as terminal_fixture
@@ -13,6 +15,7 @@ from ragbridge.owner_event_lifecycle import Event,EventJournal,Observation,Cross
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'ci/curated_original'))
 from internal_event_catalog import EventCatalog,h,pack
 from internal_event_registered_projection import structural_projection
+from ragbridge.original_history_catalog import original_structural_catalog
 
 class RegisteredHistory(unittest.TestCase):
     def setUp(self):
@@ -54,6 +57,14 @@ class RegisteredHistory(unittest.TestCase):
         self.assertEqual(len(result['active']),22);self.assertEqual(len(result['archive']),24)
         self.assertEqual(result['pending_events'],());self.assertEqual(result['quarantined'],{})
         self.assertFalse(result['native_verified']) # structural is never native or boot authority
+        source=Path(__file__).resolve().parents[1]/'ci/curated_original/internal_event_registered_projection.py'
+        parent=tempfile.TemporaryDirectory();self.addCleanup(parent.cleanup);safe=Path(parent.name).resolve();safe.chmod(0o700)
+        copied=safe/'synthetic-journal';shutil.copytree(self.fixture.j.root,copied);copied.chmod(0o700)
+        lifted,catalog=original_structural_catalog(source.read_bytes(),f.D,self.original,copied)
+        self.assertEqual(lifted,result);self.assertEqual(catalog.graph(),self.catalog.graph());self.assertEqual(catalog.archive,self.catalog.archive)
+        self.assertEqual(catalog.versions,self.catalog.versions);self.assertEqual(catalog.chain,self.catalog.chain);self.assertEqual(catalog.generation,self.catalog.generation)
+        with self.assertRaises(ValueError):original_structural_catalog(source.read_bytes()+b'\n',f.D,self.original,copied)
+        with self.assertRaises(ValueError):original_structural_catalog(source.read_bytes(),f.D,self.original,safe/'absent')
 
     def test_missing_terminal_completion_cannot_claim_reconstructed_active(self):
         self.terminal()

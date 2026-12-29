@@ -95,3 +95,5 @@
 
 !/ci/curated_original/internal_event_registered_projection.py
 !/tests/test_original_registered_history.py
+
+!/ragbridge/original_history_catalog.py
