@@ -298,7 +298,7 @@ def build(name, pins, file, *, owner_fixture=False, stock_files=None):
           environment={'DB_TYPE':'mysql','DOC_ENGINE':'elasticsearch','STORAGE_IMPL':'MINIO',
               'ES_HOST':'es01','ES_USER':'elastic','MYSQL_HOST':'mysql','MYSQL_USER':'fixture',
               'MYSQL_DBNAME':'ragflow','MINIO_HOST':'minio','MINIO_USER':'fixtureonly',
-              'MINIO_BUCKET':'ragflow','KVROCKS_HOST':'kvrocks','NATS_HOST':'nats',
+              'MINIO_BUCKET':'' if owner_fixture else 'ragflow','KVROCKS_HOST':'kvrocks','NATS_HOST':'nats',
               'NATS_PORT':'4222','KVROCKS_PORT':'6379','REGISTER_ENABLED':'1' if owner_fixture else '0',
               'ENABLE_REGISTER':'1' if owner_fixture else '0'})
     for role,bindings in mounts.items():

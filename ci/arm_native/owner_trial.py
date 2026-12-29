@@ -116,7 +116,19 @@ def run(*,docker,owned,by_role,network,fixture_name,temp,file,sterile,netinfo):
             parts.append((f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\nContent-Type: text/markdown\r\n\r\n').encode()+body+b'\r\n')
         raw,_=api('fixture upload originals','POST',f'/api/v1/datasets/{did}/documents',auth,
                   b''.join(parts)+f'--{boundary}--\r\n'.encode(), 'multipart/form-data; boundary='+boundary)
-        obj=json.loads(raw);require(obj.get('code')==0 and type(obj['data']) is list,'fixture source upload')
+        obj=json.loads(raw)
+        if obj.get('code')!=0 or type(obj.get('data')) is not list:
+            # Only fixed stock error categories, never emit response message or payload.
+            msg=obj.get('message','')
+            category='unknown'
+            if isinstance(msg,str):
+                if msg=='No file part!': category='multipart_missing'
+                elif 'bucket does not exist' in msg.lower(): category='bucket_absent'
+                elif 'storage not initialized' in msg.lower(): category='storage_uninitialized'
+                elif 'This type of file has not been supported yet!' in msg: category='file_type'
+                elif 'permission' in msg.lower(): category='permission'
+                elif 'quota' in msg.lower(): category='quota'
+            raise FixtureHeld('fixture source upload rejected: '+category)
         result={}
         for row in obj['data']:
             require(row['name'] in documents and row['name'] not in result and ID.fullmatch(row['id']),'fixture source id')

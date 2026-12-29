@@ -39,6 +39,7 @@ class EmptyNative(unittest.TestCase):
         self.assertEqual(set(mounts['ragflow-cpu']),{('/scratch/stock-entrypoint.sh','/ragflow/entrypoint.sh'),('/scratch/service_conf.yaml.template','/ragflow/conf/service_conf.yaml.template')})
         self.assertEqual(default['services']['ragflow-cpu']['environment']['REGISTER_ENABLED'],'0')
         self.assertEqual(auth['services']['ragflow-cpu']['environment']['REGISTER_ENABLED'],'1')
+        self.assertEqual(auth['services']['ragflow-cpu']['environment']['MINIO_BUCKET'],'')
         self.assertNotIn('ports',auth['services']['ragflow-cpu'])
         self.assertTrue(auth['networks']['fixture']['internal'])
 
