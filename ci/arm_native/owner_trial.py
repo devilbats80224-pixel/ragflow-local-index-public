@@ -199,6 +199,9 @@ def run(*,docker,owned,by_role,network,fixture_name,temp,file,sterile,netinfo):
             try:owner.ready_projection()
             except (ProjectionHold,OwnerHold):pass
             else:raise FixtureHeld('unparsed stock was accepted as ready')
+            try:owner.retrieve(did,sorted(x['document'] for x in manifest.values()),'synthetic query')
+            except OwnerHold:pass
+            else:raise FixtureHeld('unparsed stock was accepted for retrieval')
         # Successful restart/lease release after scope and duplicate refusals.
         with cold_owner_readonly(**kwargs) as owner:
             require(owner.original_digest(did,first_id)==sha(docs[first_name]),'exact same stock reopen')

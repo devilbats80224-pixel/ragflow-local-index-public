@@ -116,7 +116,7 @@ class ReadOnlyOwnerSession:
         self._principal=deepcopy(principal);self._active=deepcopy(manifest);self._retained=deepcopy(retained)
         a,b=_flatten(manifest),_flatten(retained)
         need(len(a)==22 and all(a[k]==b[k] for k in a.keys()&b.keys()))
-        self._expected=b|a
+        self._expected=b|a;self._ready_ids=None
 
     def _read_get(self,path,limit):
         need(self._live() is True and self._stock.principal==self._principal and self._stock.checked_stock is not None)
@@ -156,9 +156,35 @@ class ReadOnlyOwnerSession:
         need(self.catalog()==before)
         return {'active_originals':len(self._active),'total_originals':len(self._expected),'write_enabled':False}
 
+    def retrieve(self,dataset,documents,query):
+        """Stock semantic retrieval is POST but does not create/edit an index.
+
+        Fixed path, existing scoped active IDs only, no other request fields.
+        Used exclusively by the pinned original read-only MCP citation adapter.
+        """
+        ids=sorted(_flatten(self._active))
+        need(self._ready_ids==tuple(ids) and dataset==self._principal['dataset'] and type(documents) is list and documents==ids
+             and type(query) is str and 2<=len(query.strip())<=240 and all(c.isprintable() for c in query)
+             and self._live() is True and self._stock.principal==self._principal and self._stock.checked_stock is not None)
+        token=self._read();need(TOKEN.fullmatch(token))
+        body=json.dumps({'question':query.strip(),'dataset_ids':[dataset],'document_ids':ids,
+                         'page_size':16,'use_kg':False,'include_knowledge_compilation':False},separators=(',',':'))
+        cfg=bytearray(('url = "http://127.0.0.1/api/v1/retrieval"\nrequest = "POST"\nheader = "Content-Type: application/json"\nheader = "Authorization: Bearer '+token+'"\ndata-binary = '+json.dumps(body)+'\n').encode())
+        try:
+            need(len(cfg)<=4096)
+            raw=self._stock._run(["exec","-i",self._stock.app,"/usr/bin/curl","--disable","--noproxy","*","--proto","=http","--max-redirs","0","--max-time","30","--fail","--silent","--max-filesize","500000","--config","-"],bytes(cfg),limit=500000,timeout=32)
+            obj=json.loads(raw);need(self._live() is True and obj.get('code')==0)
+            chunks=obj['data']['chunks']
+            need(type(chunks) is list and len(chunks)<=20 and all(type(row) is dict and row.get('document_id') in ids and row.get('dataset_id',dataset)==dataset for row in chunks))
+            return chunks
+        finally:cfg[:]=b'\0'*len(cfg)
+
     def ready_projection(self):
         """The existing strict COMPLETED/nonempty-chunk gate remains mandatory."""
-        return read_native_projection(self._active,self._retained,self.catalog,self._original)
+        self._ready_ids=None
+        result=read_native_projection(self._active,self._retained,self.catalog,self._original)
+        self._ready_ids=result
+        return result
 
 
 @contextmanager

@@ -50,3 +50,15 @@
 !/ci/relay_attach/
 !/ci/relay_attach/run.py
 !/.github/workflows/native-relay-fixture.yml
+!/tests/test_native_reader_service.py
+
+!/tests/test_readonly_embedding.py
+
+!/macos/
+!/macos/OwnerApproval.swift
+!/macos/native_owner_worker.py
+!/macos/install_same_reader.py
+!/tests/test_mac_owner_authority.py
+!/tests/test_mac_reader_install.py
+
+!/macos/README.md

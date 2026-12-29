@@ -1,7 +1,8 @@
 """Local synthetic ownership/file contract; the separate native job uses stock."""
-import hashlib, os, tempfile, unittest
+import hashlib, os, tempfile, unittest, json
+from types import SimpleNamespace
 from pathlib import Path
-from ragbridge.native_owner_supervisor import OwnerHold, _protected_credential as protected_credential, same_label_lease, directory_identity, credential_identity
+from ragbridge.native_owner_supervisor import OwnerHold, _protected_credential as protected_credential, same_label_lease, directory_identity, credential_identity, ReadOnlyOwnerSession
 
 class OwnerSupervisorTests(unittest.TestCase):
     def test_exclusive_lease_and_release(self):
@@ -43,6 +44,20 @@ class OwnerSupervisorTests(unittest.TestCase):
             # A separately approved future attempt can supply the new current pin.
             with protected_credential(p,lambda:True,credential_identity(p)) as read:
                 self.assertTrue(read().startswith('ragflow-'))
+
+    def test_readonly_retrieval_rejects_foreign_document_before_native(self):
+        active={f'n{i}.md':{'document':f'{i:032x}','digest':'a'*64} for i in range(1,23)}
+        calls=[]; principal={'dataset':'b'*32}; stock=SimpleNamespace(principal=principal,checked_stock='c'*64,
+            app='d'*64,_run=lambda argv,stdin,**kw: (calls.append((argv,stdin)) or b'{"code":0,"data":{"chunks":[]}}'))
+        session=ReadOnlyOwnerSession(stock,lambda:'ragflow-FIXTUREONLY123456',lambda:True,principal,active,active)
+        with self.assertRaises(OwnerHold):session.retrieve(principal['dataset'],['0'*32],'fixture query')
+        self.assertFalse(calls)
+        ids=sorted(x['document'] for x in active.values())
+        with self.assertRaises(OwnerHold):session.retrieve(principal['dataset'],ids,'fixture query')
+        self.assertFalse(calls)
+        session._ready_ids=tuple(ids) # isolated transport-only seam; real stock must pass readiness
+        self.assertEqual(session.retrieve(principal['dataset'],ids,'fixture query'),[])
+        self.assertIn(b'/api/v1/retrieval',calls[0][1]);self.assertIn(b'POST',calls[0][1])
 
     def test_denied_authorization_never_enters_provider(self):
         with tempfile.TemporaryDirectory() as root:
