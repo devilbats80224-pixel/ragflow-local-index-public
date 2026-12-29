@@ -144,6 +144,8 @@ def run_curated(*,mounted,did,principal,docs,manifest,retained,updates,api,js,au
     statuses=[];cancelled=ThreadEvent()
     def record_status(x):
         status=x.get('status','unknown');statuses.append(status)
+        if status=='embedding_scope_denied' and x.get('reason') in ('queue_observation_error','queue_scope','source_observation_error','source_projection'):
+            print('Fixture guarded embedding denied: '+x['reason'],flush=True)
         if status in ('verified_active_event','no_change'):
             print('PASS: original scheduler status '+status+'; verified events='+str(len(catalog.chain)),flush=True)
         if status=='no_change' and len(catalog.chain)==6:cancelled.set()
@@ -158,6 +160,9 @@ def run_curated(*,mounted,did,principal,docs,manifest,retained,updates,api,js,au
     require(len(catalog.chain)==6 and len(catalog.archive)==58 and len(catalog.graph())==22,'six original scheduler verified promotions')
     require(sum(graph[k]!=catalog.graph()[k] for k in graph)==6 and all(catalog.graph()[k]['sha256']==h(source[k]) for k in graph),'exact changed paths')
     require(wiring.view.verify_archive(catalog.archive,require_parsed=True)==h(pack(catalog.archive)),'58 exact retained native originals')
-    require(citations(catalog.graph())['items']=={k:h(v) for k,v in source.items()},'promoted source exact citations')
+    current=catalog.graph()
+    witness=(sorted(updates)[0],sorted(set(graph)-set(updates))[0])
+    for path in witness:cache.discard((current[path]['id'],current[path]['sha256']))
+    require(citations(current)['items']=={k:h(v) for k,v in source.items()},'promoted source exact citations and two fresh native witnesses')
     require(wiring.scheduler.tick()['status']=='not_due' and 590<=wiring.scheduler.next_at-time.time()<=600,'exact original 600-second steady scheduling')
     print('PASS: exact former 600-second scheduler, six native gated normal dispatch promotions, 58 verified originals and 22 current search scope.',flush=True)
