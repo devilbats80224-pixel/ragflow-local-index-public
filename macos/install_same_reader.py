@@ -45,6 +45,14 @@ def candidate_descriptor(old,helper,plan_path,plan_sha):
     return plistlib.dumps(d)
 
 
+def registered_rebind_transaction(bundle, plan_sha):
+    # Preserve every earlier exact rollback inode; a subsequent approved plan
+    # must use its own transaction suffix, never remove an earlier backup.
+    need(isinstance(bundle,Path) and bundle.is_absolute() and bundle.resolve()==bundle
+         and isinstance(plan_sha,str) and re.fullmatch(r'[0-9a-f]{64}',plan_sha))
+    return bundle/('registered-rebind-'+plan_sha)
+
+
 def main(mode,path,digest,candidate_sha=None):
     need(sys.platform=='darwin' and mode in ('--preview','--install','--rollback','--watchdog'))
     path=Path(path);raw=read(path);need(sha(raw)==digest);plan=json.loads(raw)
@@ -60,7 +68,7 @@ def main(mode,path,digest,candidate_sha=None):
     for name,expected in modules.items():need(sha(read(bundle/name,8388608))==expected)
     sys.path.insert(0,str(bundle))
     from ragbridge.registered_peer_rebind import apply as rebind,rollback as rebind_rollback,NAMES,pin as rebind_pin,read as rebind_read
-    rebind_base=Path(plan['registered_base']);rebind_tx=bundle/'registered-rebind'
+    rebind_base=Path(plan['registered_base']);rebind_tx=registered_rebind_transaction(bundle,digest)
     need(rebind_base.is_absolute() and rebind_base.resolve()==rebind_base and set(plan['registered_expected'])==set(NAMES))
     descriptor=Path.home()/'Library/LaunchAgents'/f'{LABEL}.plist'
     socket_path=Path.home()/'.local-ragflow-reader-v1/g254-reader.sock'
