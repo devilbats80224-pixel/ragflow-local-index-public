@@ -187,6 +187,16 @@ def run(*,docker,owned,by_role,network,fixture_name,temp,file,sterile,netinfo):
               'owner_user':'root' if row['User'] in ('','0','root','0:0') else 'other',
               'portless':not row['Ports'],'isolated':set(row['Networks'])=={network}}
         stock_before=observe_app();require(stock_before['state']=='running' and stock_before['portless'] and stock_before['isolated'],'fixture stock ports')
+        from scoped_transport_fixture import fixture_transport
+        try:
+            transport=fixture_transport(docker=docker,app=app,probe=model,owned=owned,network=network,fixture_name=fixture_name,netinfo=netinfo,observe_app=observe_app,expected=stock_before,auth=auth,dataset=did)
+            native=transport('original',f'/api/v1/datasets/{did}/documents/{first_id}','GET',None,None,(first_id,),False,None).stdout
+            require(native==docs[first_name],'early exact original scoped transport native readback')
+        except Exception as e:
+            text=str(e)
+            if isinstance(e,RuntimeError) and re.fullmatch(r'isolated original scoped transport held: [a-zA-Z0-9_ +.-]+',text):raise FixtureHeld(text) from None
+            raise FixtureHeld('early exact scoped transport held: '+type(e).__name__) from None
+        print('PASS: original byte-pinned scoped transport native read; writes use original run_guarded final permit.',flush=True)
         raw=docker('pin stock executable','cp',app+':/usr/bin/curl','-')
         with tarfile.open(fileobj=io.BytesIO(raw),mode='r:') as tar:
             item=tar.next();require(item is not None and item.name=='curl' and item.isfile(),'stock executable archive')
@@ -263,7 +273,7 @@ def run(*,docker,owned,by_role,network,fixture_name,temp,file,sterile,netinfo):
             verify_cold_fallback(did=did,manifest=manifest,api=api,js=js,auth=auth,require=require,expected_state='held_readonly',expected_physical=52)
             from curated_trial import run_curated
             try:
-                run_curated(mounted=mounted,did=did,principal=principal,docs=docs,manifest=manifest,retained=retained,updates=updates,api=api,js=js,auth=auth,observe_app=observe_app,stock_before=stock_before,docker=docker,model=model,temp=temp,require=require)
+                run_curated(mounted=mounted,did=did,principal=principal,docs=docs,manifest=manifest,retained=retained,updates=updates,api=api,js=js,auth=auth,observe_app=observe_app,stock_before=stock_before,docker=docker,model=model,temp=temp,require=require,exact_transport=transport)
             except RuntimeError as e:
                 # All messages in this adapter are fixed fixture-only labels.
                 raise FixtureHeld(str(e)) from None

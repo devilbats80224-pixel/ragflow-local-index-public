@@ -82,3 +82,13 @@
 
 !/ragbridge/active_handoff_boundary.py
 !/tests/test_active_handoff_boundary.py
+
+!/ragbridge/bounded_curated_factory.py
+!/ragbridge/mac_curated_authority.py
+!/tests/test_bounded_curated_factory.py
+!/macos/CuratedOwnerApproval.swift
+
+!/ci/arm_native/scoped_transport_fixture.py
+!/ci/curated_original/new-private-index-stdin-envelope.py
+!/ci/curated_original/new-private-index-route-candidate-paged.py
+!/tests/test_exact_scoped_transport.py

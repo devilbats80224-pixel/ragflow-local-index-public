@@ -306,7 +306,8 @@ def build(name, pins, file, *, owner_fixture=False, stock_files=None):
     return {'name':name,'services':s,
        'networks':{'fixture':{'name':name+'_internal','driver':'bridge','internal':True,
               'enable_ipv6':False,'labels':{OWNER:name},
-              'driver_opts':{'com.docker.network.bridge.gateway_mode_ipv4':'isolated'}}}},mounts
+              'driver_opts':{'com.docker.network.bridge.gateway_mode_ipv4':'isolated'},
+              **({'ipam':{'config':[{'subnet':'10.203.%d.%d/28'%(hashlib.sha256(name.encode()).digest()[0],16*(hashlib.sha256(name.encode()).digest()[1] % 16))}]}} if owner_fixture else {})}}},mounts
 
 
 def main():
