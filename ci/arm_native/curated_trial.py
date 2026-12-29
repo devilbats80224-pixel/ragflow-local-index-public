@@ -22,6 +22,7 @@ from ragbridge.formal_model_pump import FormalRelayEpochBridge,model_pump
 from ragbridge.relay_maintenance import attach_existing_relay
 from ragbridge.owner_event_lifecycle import Authorization,EventJournal
 from ragbridge.active_handoff_boundary import snapshot,recovery_classification
+from ragbridge.bounded_curated_factory import reviewed_scope,_construct
 from ragbridge.owner_cold_queue import PROBE_SOURCE as NAMED
 from ragbridge.owner_queue_claim import PROBE_SOURCE as TASKS
 
@@ -187,7 +188,13 @@ def run_curated(*,mounted,did,principal,docs,manifest,retained,updates,api,js,au
             clock_sample['steady']=(clock_sample['first'],wiring.scheduler.next_at);cancelled.set()
         if status.startswith(('hold_','not_sent_')) or status in ('held_terminal_path_other_sources_current','embedding_scope_denied'):
             print('Fixture original scheduler first hold: '+status+' '+str(x.get('error_type','')),flush=True);cancelled.set()
-    wiring=ExistingOwnerWiring(dataset=did,principal=principal,identity=identity,original_graph=graph,mounted=mounted,stock_run=stock_run,probe_exec=probe_exec,task_metadata=task_metadata,owner_live=live,observe_identity=lambda:identity if live() else '',source_read=source_read,source_digests=source_digests,standing_policy=policy,read_policy=read_policy,authorize_event=authorize,verify_authority=verify_authority,scope_factory=scope_factory,journal_for=lambda e:EventJournal(root,e),prior_scope_events=historical,citation_readback=citations,record_status=record_status,question=lambda e:source[e.path].decode().splitlines()[0].lstrip('# ').strip(),clock=original_clock,cold_result=cold)
+    scope=reviewed_scope(did,principal,graph,catalog.graph(),archive,historical,policy)
+    wiring_inputs=dict(dataset=did,principal=principal,identity=identity,original_graph=graph,mounted=mounted,stock_run=stock_run,probe_exec=probe_exec,task_metadata=task_metadata,owner_live=live,observe_identity=lambda:identity if live() else '',source_read=source_read,source_digests=source_digests,standing_policy=policy,read_policy=read_policy,authorize_event=authorize,verify_authority=verify_authority,scope_factory=scope_factory,journal_for=lambda e:EventJournal(root,e),prior_scope_events=historical,citation_readback=citations,record_status=record_status,question=lambda e:source[e.path].decode().splitlines()[0].lstrip('# ').strip(),clock=original_clock,cold_result=cold)
+    # Pure construction seam under real hosted test-only native stock identity;
+    # this fixture never calls the production native authorization gate.
+    wiring=_construct(scope,wiring_inputs)
+    require(type(wiring) is ExistingOwnerWiring,'exact former scheduler constructed by bounded scope factory')
+    print('PASS: bounded curated scope factory constructed exact original native wiring; synthetic authority only.',flush=True)
     def report_failure(label,callback):
         def checked(*args,**kwargs):
             try:
@@ -211,8 +218,8 @@ def run_curated(*,mounted,did,principal,docs,manifest,retained,updates,api,js,au
     wiring.executor.parse_readback=report_failure('parse_readback',wiring.executor.parse_readback)
     wiring.scheduler.citations=report_failure('native_citation',wiring.scheduler.citations)
     wiring.scheduler.archive=report_failure('native_archive',wiring.scheduler.archive)
-    prior_catalog=wiring.view.verify_archive(archive,require_parsed=True)
-    require(prior_catalog==h(pack(archive)),'true parsed baseline 52 native originals')
+    prior_catalog=scope['archive_sha']
+    require(prior_catalog==h(pack(archive)),'true parsed baseline 52 native originals verified inside bounded factory')
     prior_journal=snapshot(root)
     require(recovery_classification(prior_journal,root,prior_catalog,prior_catalog)=='candidate_preappend_unchanged','before native append journal/catalog boundary')
     print('PASS: exact former ExistingOwnerWiring admitted independently verified synthetic cold archive 52.',flush=True)

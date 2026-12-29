@@ -82,3 +82,8 @@
 
 !/ragbridge/active_handoff_boundary.py
 !/tests/test_active_handoff_boundary.py
+
+!/ragbridge/bounded_curated_factory.py
+!/ragbridge/mac_curated_authority.py
+!/tests/test_bounded_curated_factory.py
+!/macos/CuratedOwnerApproval.swift
