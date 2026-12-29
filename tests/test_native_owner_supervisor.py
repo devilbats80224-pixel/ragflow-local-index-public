@@ -1,6 +1,7 @@
 """Local synthetic ownership/file contract; the separate native job uses stock."""
 import hashlib, os, tempfile, unittest, json
 from types import SimpleNamespace
+from unittest.mock import patch
 from pathlib import Path
 from ragbridge.native_owner_supervisor import OwnerHold, _protected_credential as protected_credential, same_label_lease, directory_identity, credential_identity, ReadOnlyOwnerSession
 
@@ -36,9 +37,23 @@ class OwnerSupervisorTests(unittest.TestCase):
             p=parent/'fixture';p.write_bytes(b'ragflow-FIXTUREONLY123456');p.chmod(0o600)
             keypin=credential_identity(p)
             with protected_credential(p,lambda:True,keypin) as read:self.assertTrue(read().startswith('ragflow-'))
-            parent.chmod(0o777)
-            with self.assertRaises(OwnerHold):credential_identity(p)
+            for mode in (0o757,0o775,0o777):
+                parent.chmod(mode)
+                with self.assertRaises(OwnerHold):credential_identity(p)
             parent.chmod(0o755)
+            stat=parent.lstat();real_lstat=Path.lstat
+            def foreign(obj):
+                if obj==parent:return SimpleNamespace(st_mode=stat.st_mode,st_uid=os.getuid()+1,st_dev=stat.st_dev,st_ino=stat.st_ino)
+                return real_lstat(obj)
+            with patch.object(Path,'lstat',foreign):
+                with self.assertRaises(OwnerHold):credential_identity(p)
+            link=parent/'parent-link';link.symlink_to(parent)
+            with self.assertRaises(OwnerHold):credential_identity(link/'fixture')
+        with tempfile.TemporaryDirectory() as outer:
+            r=Path(outer).resolve();parent=r/'original';parent.mkdir(mode=0o755);p=parent/'fixture';p.write_bytes(b'ragflow-FIXTUREONLY123456');p.chmod(0o600);keypin=credential_identity(p)
+            parent.rename(r/'old');parent.mkdir(mode=0o755);p.write_bytes(b'ragflow-FIXTUREONLY123456');p.chmod(0o600)
+            with self.assertRaises(OwnerHold):
+                with protected_credential(p,lambda:True,keypin):pass
 
     def test_current_attempt_pins_refuse_replaced_credential_or_other_directory(self):
         with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as other:
