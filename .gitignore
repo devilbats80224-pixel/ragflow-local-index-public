@@ -66,3 +66,5 @@
 !/tests/test_registered_peer_rebind.py
 
 !/tests/test_existing_python_runtime.py
+
+!/ci/arm_native/fixture_embedding.py

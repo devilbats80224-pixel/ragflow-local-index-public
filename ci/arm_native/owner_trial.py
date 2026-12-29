@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 
 # Public RSA key published in RAGFlow's normal CLI and frontend; not a secret.
 PUBLIC_RSA='''-----BEGIN PUBLIC KEY-----
@@ -99,10 +100,30 @@ def run(*,docker,owned,by_role,network,fixture_name,temp,file,sterile,netinfo):
     me,_=js('fixture owner identity','GET','/api/v1/users/me',auth)
     require(ID.fullmatch(me['id']) and me['is_superuser'] is False,'fixture nonadmin identity')
     print('PASS: official synthetic registration, normal login, test-only API authentication.',flush=True)
+    # Existing pinned Python relay test image, but only a synthetic test model
+    # and exclusively the isolated private network. Never use the host's model.
+    image='python@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64'
+    docker('public fixture embedding image','pull','--platform','linux/arm64',image,limit=120)
+    program=(Path(__file__).parent/'fixture_embedding.py').read_text()
+    model=docker('create private fixture embedding','create','--name',fixture_name+'-embed',
+                 '--network',network,'--network-alias','fixture-embed','--label','com.docker.compose.project='+fixture_name,
+                 '--label','org.ragflow.synthetic-run='+fixture_name,
+                 '--log-driver','none','--memory','64m','--pids-limit','32','--security-opt','no-new-privileges:true',
+                 image,'python','-u','-c',program).decode().strip()
+    require(owned(model),'fixture embedding labeled scope')
+    docker('start private fixture embedding','start',model)
+    row=json.loads(docker('verify fixture embedding confinement','inspect','-f',
+          '{"ports":{{json .HostConfig.PortBindings}},"mounts":{{json .Mounts}},"networks":{{json .NetworkSettings.Networks}}}',model))
+    require(not row['ports'] and not row['mounts'] and set(row['networks'])=={network} and netinfo()['Internal'] is True,'fixture embedding containment')
+    js('fixture Ollama provider','PUT','/api/v1/providers',login,{'provider_name':'Ollama'})
+    js('fixture Ollama instance','POST','/api/v1/providers/Ollama/instances',login,
+       {'instance_name':'fixture','base_url':'http://fixture-embed:11434','model_info':[{'model_name':'fixture-embedding','model_type':['embedding'],'max_tokens':8192}]})
+    print('PASS: isolated model provider admitted through official owner API; synthetic vectors only.',flush=True)
+
 
     def new_dataset(name):
         data,_=js('fixture private dataset','POST','/api/v1/datasets',auth,
-                  {'name':name,'language':'English','permission':'me','parser_id':'general','parse_type':1})
+                  {'name':name,'language':'English','permission':'me','parser_id':'general','parse_type':1,'embedding_model':'fixture-embedding@fixture@Ollama'})
         require(ID.fullmatch(data['id']) is not None,'fixture dataset identity')
         return data
     prior=new_dataset('Fixture retained dataset');active=new_dataset('Fixture current dataset')
@@ -232,6 +253,35 @@ def run(*,docker,owned,by_role,network,fixture_name,temp,file,sterile,netinfo):
             else:raise FixtureHeld('unparsed additions accepted before native verification')
         require(observe_app()==stock_before,'fixture same stock after append')
         print('PASS: actual stock append of six scoped synthetic revisions; all 52 retained originals plus six verified, existing active 22 retained and unparsed projection withheld.',flush=True)
+        # Original stock v1.0.0 ingestion route used by the formal scheduler.
+        # Verify actual native metadata and chunk citations; no fake parse status.
+        def parse(ids):
+            js('fixture native parse request','POST',f'/api/v1/datasets/{did}/documents/parse',auth,{'document_ids':ids})
+            expected=set(ids);deadline=time.monotonic()+240
+            while time.monotonic()<deadline:
+                rows,_=js('fixture native readback','GET',f'/api/v1/datasets/{did}/documents?page=1&page_size=100',auth)
+                selected=[r for r in rows['docs'] if r['id'] in expected]
+                require(len(selected)==len(expected),'fixture parse exact list')
+                require(not any(r.get('ingestion_status') in ('FAILED','CANCELLED') for r in selected),'fixture native parser terminal error')
+                if all(r.get('ingestion_status')=='COMPLETED' and type(r.get('chunk_count')) is int and r['chunk_count']>0 for r in selected):return
+                time.sleep(3)
+            raise FixtureHeld('fixture actual native parse timed out')
+        parse([first_id])
+        print('PASS: first actual native parse and nonempty indexed chunk.',flush=True)
+        parse(sorted(v['document'] for v in after.values() if v['document']!=first_id))
+        next_manifest=manifest.copy()
+        for e in delta['events']:next_manifest[e.path]=appended[e.native_name]
+        require(len(next_manifest)==22 and len({v['document'] for v in next_manifest.values()}&{v['document'] for v in manifest.values()})==16,'fixture precisely six projected active originals')
+        with cold_owner_readonly(**(kwargs|{'active':next_manifest,'retained':after})) as owner:
+            require(owner.originals_verified()=={'active_originals':22,'total_originals':58,'write_enabled':False},'fixture archive after parse')
+            ids=owner.ready_projection()
+            require(set(ids)=={v['document'] for v in next_manifest.values()},'fixture actual parsed active projection')
+            for query in ('Invented fixture 1','New synthetic revision'):
+                chunks=owner.retrieve(did,sorted(ids),query)
+                require(bool(chunks) and all(r['document_id'] in ids for r in chunks),'fixture native returned scoped citations')
+        require(observe_app()==stock_before,'fixture same stock after native parse and readback')
+        print('PASS: actual stock parse + 58 original bytes + 22 exact projected active originals + two scoped retrievals using the isolated synthetic embedding peer.',flush=True)
+
 
     finally:
         # Only our isolated, short-lived synthetic credential is removed.
