@@ -49,6 +49,10 @@ def main(mode,path,digest,candidate_sha=None):
     need(sys.platform=='darwin' and mode in ('--preview','--install','--rollback','--watchdog'))
     path=Path(path);raw=read(path);need(sha(raw)==digest);plan=json.loads(raw)
     bundle=path.parent;helper=bundle/'owner-approval';worker=bundle/'native_owner_worker.py'
+    base=Path.home()/'MemoryHub/Obsidian/Qwen-RAGFlow-Pilot/recovery'
+    need(bundle.parent==base and bundle.name.startswith('normal-reader-maintenance-') and base.resolve()==base and bundle.resolve()==bundle)
+    for directory in (base,bundle):
+        z=directory.lstat();need(stat.S_ISDIR(z.st_mode) and z.st_uid==os.getuid() and not z.st_mode&0o077)
     need(plan['label']==LABEL and plan['scope']=='existing_read_only' and plan['writer_enabled'] is False and plan['relay_restart_allowed'] is True)
     need(sha(read(helper,8388608))==plan['helper_sha256'] and sha(read(worker,8388608))==plan['worker_sha256'] and sha(read(Path(__file__).resolve(),8388608))==plan['installer_sha256'])
     # Exact reviewed package, never import mutable or unlisted local modules.
@@ -108,7 +112,7 @@ def main(mode,path,digest,candidate_sha=None):
     if mode=='--preview':
         need(no_pid(registered()) and path_matches(registered()))
         print(json.dumps({'status':'preview_only','label':LABEL,'candidate_sha256':cs,'prior_inactive':True,'relay_restart_allowed':True,'writer_enabled':False}));return
-    need(candidate_sha==cs and not any(os.path.lexists(x) for x in (backup,stage,transaction,committed,rolled,Path(plan['receipt_path']))))
+    need(candidate_sha==cs and not any(os.path.lexists(x) for x in (backup,stage,transaction,committed,rolled,bundle/'boot-stage.jsonl',Path(plan['receipt_path']))))
     info=registered();need(path_matches(info) and no_pid(info))
     # Install is the only path that writes the existing launch descriptor. The
     # worker separately requires explicit OS owner authentication before any API.
