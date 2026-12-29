@@ -68,3 +68,6 @@
 !/tests/test_existing_python_runtime.py
 
 !/macos/ManagedOwnerBootstrap.swift
+
+!/macos/LegacyOwnerBootPolicy.swift
+!/ci/legacy_boot_fixture.py
