@@ -291,7 +291,7 @@ def build(name, pins, file, *, owner_fixture=False, stock_files=None):
                          'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli -h 127.0.0.1 -p 6379 --raw ping 2>/dev/null | grep -Fxq PONG'],
                          'interval':'5s','timeout':'3s','retries':12,'start_period':'20s'})
     s['nats']['command']=['-js','-sd','/data','--http_port','8222']
-    s['ragflow-cpu'].update(command=['--disable-ingestor','--disable-syncer'],
+    s['ragflow-cpu'].update(command=(['--disable-syncer'] if owner_fixture else ['--disable-ingestor','--disable-syncer']),
           depends_on=['mysql','minio','es01','kvrocks','nats'],
           env_file=[env('ragflow',{'MYSQL_PASSWORD':cred['db'],'MINIO_PASSWORD':cred['object'],
                                   'ELASTIC_PASSWORD':cred['es'],'REDIS_PASSWORD':cred['kv']})],

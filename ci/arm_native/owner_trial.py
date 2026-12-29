@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 
 # Public RSA key published in RAGFlow's normal CLI and frontend; not a secret.
 PUBLIC_RSA='''-----BEGIN PUBLIC KEY-----
@@ -75,12 +76,15 @@ def run(*,docker,owned,by_role,network,fixture_name,temp,file,sterile,netinfo):
                 for line in header.splitlines()[1:] if b':' in line}
         return response,fields
 
-    def js(stage,method,path,auth=None,body=None):
+    def js(stage,method,path,auth=None,body=None,*,allow_empty=False):
         raw,headers=api(stage,method,path,auth,
                         json.dumps(body,separators=(',',':')).encode('ascii') if body is not None else None,
                         'application/json' if body is not None else None)
-        obj=json.loads(raw);require(type(obj) is dict and obj.get('code')==0,stage+' stock code')
-        return obj['data'],headers
+        try:obj=json.loads(raw)
+        except (ValueError,TypeError):raise FixtureHeld(stage+' stock JSON missing') from None
+        require(type(obj) is dict and obj.get('code')==0,stage+' stock code')
+        require(allow_empty or 'data' in obj,stage+' stock data missing')
+        return obj.get('data'),headers
 
     pub=file('fixture-public-encryption.pem',PUBLIC_RSA)
     password=secrets.token_urlsafe(24)
@@ -99,10 +103,37 @@ def run(*,docker,owned,by_role,network,fixture_name,temp,file,sterile,netinfo):
     me,_=js('fixture owner identity','GET','/api/v1/users/me',auth)
     require(ID.fullmatch(me['id']) and me['is_superuser'] is False,'fixture nonadmin identity')
     print('PASS: official synthetic registration, normal login, test-only API authentication.',flush=True)
+    # Existing pinned Python relay test image, but only a synthetic test model
+    # and exclusively the isolated private network. Never use the host's model.
+    image='python@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64'
+    def model_docker(stage,*args,**kwargs):
+        try:return docker(stage,*args,**kwargs)
+        except Exception:raise FixtureHeld(stage+' failed') from None
+    model_docker('public fixture embedding image','pull','--platform','linux/arm64',image,limit=120)
+    print('PASS: public fixture embedding image pulled.',flush=True)
+    program=(Path(__file__).parent/'fixture_embedding.py').read_text()
+    model=model_docker('create private fixture embedding','create','--name',fixture_name+'-embed',
+                 '--network',network,'--network-alias','fixture-embed','--label','com.docker.compose.project='+fixture_name,
+                 '--label','org.ragflow.synthetic-run='+fixture_name,
+                 '--log-driver','none','--memory','64m','--pids-limit','32','--security-opt','no-new-privileges:true',
+                 image,'python','-u','-c',program).decode().strip()
+    require(owned(model),'fixture embedding labeled scope')
+    print('PASS: private fixture embedding container exact ownership.',flush=True)
+    model_docker('start private fixture embedding','start',model)
+    row=json.loads(model_docker('verify fixture embedding confinement','inspect','-f',
+          '{"ports":{{json .HostConfig.PortBindings}},"mounts":{{json .Mounts}},"networks":{{json .NetworkSettings.Networks}}}',model))
+    print('PASS: private fixture embedding started and inspected.',flush=True)
+    require(not row['ports'] and not row['mounts'] and set(row['networks'])=={network} and netinfo()['Internal'] is True,'fixture embedding containment')
+    js('fixture Ollama provider','PUT','/api/v1/providers',login,{'provider_name':'Ollama'},allow_empty=True)
+    print('PASS: native provider creation response accepted.',flush=True)
+    js('fixture Ollama instance','POST','/api/v1/providers/Ollama/instances',login,
+       {'instance_name':'fixture','base_url':'http://fixture-embed:11434','model_info':[{'model_name':'fixture-embedding','model_type':['embedding'],'max_tokens':8192}]},allow_empty=True)
+    print('PASS: isolated model provider admitted through official owner API; synthetic vectors only.',flush=True)
+
 
     def new_dataset(name):
         data,_=js('fixture private dataset','POST','/api/v1/datasets',auth,
-                  {'name':name,'language':'English','permission':'me','parser_id':'general','parse_type':1})
+                  {'name':name,'language':'English','permission':'me','parser_id':'general','parse_type':1,'embedding_model':'fixture-embedding@fixture@Ollama'})
         require(ID.fullmatch(data['id']) is not None,'fixture dataset identity')
         return data
     prior=new_dataset('Fixture retained dataset');active=new_dataset('Fixture current dataset')
@@ -159,7 +190,7 @@ def run(*,docker,owned,by_role,network,fixture_name,temp,file,sterile,netinfo):
         stock_sha=sha(tar.extractfile(item).read());require(tar.next() is None,'stock archive cardinality')
     principal={'account':me['id'],'tenant':active['tenant_id'],'dataset':did,'owner':True,'permission':'me','existing_only':True,'runtime':stock_before['instance']}
     secret_path=Path(file('fixture-owner-protected',token))
-    del login,key,auth,token,password
+    del login,key,token,password
     def stock_factory(live):
         return StockOwnerAccess(prefix=prefix,app=app,instance=stock_before['instance'],dataset=did,
             owner_live=live,observe_app=observe_app,prior={'dataset_id':prior['id'],'dataset_name':prior['name']},
@@ -207,6 +238,61 @@ def run(*,docker,owned,by_role,network,fixture_name,temp,file,sterile,netinfo):
             require(owner.original_digest(did,first_id)==sha(docs[first_name]),'exact same stock reopen')
         require(observe_app()==stock_before,'stock unchanged after owner context')
         print('PASS: actual stock owner identity + exact 22 original SHA, foreign scope refused, duplicate owner refused, unparsed readiness held, same-label reopen; no native writer.',flush=True)
+        # The existing scheduler plans only the six changed members of its
+        # original 22-path scope. This isolated official stock fixture proves
+        # the native append/retention contract without enabling a live writer.
+        from ragbridge.owner_event_lifecycle import curated_diff
+        retained=manifest|upload({f'fixture-retained-{n:02d}.md':f'# Retained synthetic original {n}\n'.encode() for n in range(1,31)})
+        require(len(retained)==52,'fixture exact archived baseline')
+        updates={name:docs[name]+b'New synthetic revision.\n' for name in sorted(docs)[:6]}
+        graph={name:{'id':row['document'],'sha256':row['digest']} for name,row in manifest.items()}
+        current={name:sha(updates.get(name,raw)) for name,raw in docs.items()}
+        delta=curated_diff(did,graph,current,frozenset(docs))
+        require(delta['status']=='changed' and len(delta['events'])==6 and {e.path for e in delta['events']}==set(updates),'fixture exact curated changes')
+        require(curated_diff(did,graph,current|{'unapproved.md':sha(b'unapproved')},frozenset(docs))['status']=='hold_scope','fixture reject extra source')
+        appended=upload({e.native_name:updates[e.path] for e in delta['events']})
+        require(len(appended)==6 and set(appended).isdisjoint(retained),'fixture append name isolation')
+        after=retained|appended
+        require(len(after)==58 and len({v['document'] for v in after.values()})==58,'fixture retained archive and six new native identities')
+        with cold_owner_readonly(**(kwargs|{'retained':after})) as owner:
+            require(owner.originals_verified()=={'active_originals':22,'total_originals':58,'write_enabled':False},'fixture all originals preserved')
+            for e in delta['events']:
+                require(owner.original_digest(did,e.old_id)==e.old_sha and owner.original_digest(did,appended[e.native_name]['document'])==e.new_sha,'fixture old and new native exact bytes')
+            try:owner.ready_projection()
+            except (ProjectionHold,OwnerHold):pass
+            else:raise FixtureHeld('unparsed additions accepted before native verification')
+        require(observe_app()==stock_before,'fixture same stock after append')
+        print('PASS: actual stock append of six scoped synthetic revisions; all 52 retained originals plus six verified, existing active 22 retained and unparsed projection withheld.',flush=True)
+        # Original stock v1.0.0 ingestion route used by the formal scheduler.
+        # Verify actual native metadata and chunk citations; no fake parse status.
+        def parse(ids):
+            js('fixture native parse request','POST',f'/api/v1/datasets/{did}/documents/parse',auth,{'document_ids':ids})
+            expected=set(ids);deadline=time.monotonic()+240
+            while time.monotonic()<deadline:
+                rows,_=js('fixture native readback','GET',f'/api/v1/datasets/{did}/documents?page=1&page_size=100',auth)
+                selected=[r for r in rows['docs'] if r['id'] in expected]
+                require(len(selected)==len(expected),'fixture parse exact list')
+                require(not any(r.get('ingestion_status') in ('FAILED','CANCELLED') for r in selected),'fixture native parser terminal error')
+                if all(r.get('ingestion_status')=='COMPLETED' and type(r.get('chunk_count')) is int and r['chunk_count']>0 for r in selected):return
+                time.sleep(3)
+            raise FixtureHeld('fixture actual native parse timed out')
+        parse([first_id])
+        print('PASS: first actual native parse and nonempty indexed chunk.',flush=True)
+        parse(sorted(v['document'] for v in after.values() if v['document']!=first_id))
+        next_manifest=manifest.copy()
+        for e in delta['events']:next_manifest[e.path]=appended[e.native_name]
+        require(len(next_manifest)==22 and len({v['document'] for v in next_manifest.values()}&{v['document'] for v in manifest.values()})==16,'fixture precisely six projected active originals')
+        with cold_owner_readonly(**(kwargs|{'active':next_manifest,'retained':after})) as owner:
+            require(owner.originals_verified()=={'active_originals':22,'total_originals':58,'write_enabled':False},'fixture archive after parse')
+            ids=owner.ready_projection()
+            require(set(ids)=={v['document'] for v in next_manifest.values()},'fixture actual parsed active projection')
+            for query in ('Invented fixture 1','New synthetic revision'):
+                chunks=owner.retrieve(did,sorted(ids),query)
+                require(bool(chunks) and all(r['document_id'] in ids for r in chunks),'fixture native returned scoped citations')
+        require(observe_app()==stock_before,'fixture same stock after native parse and readback')
+        print('PASS: actual stock parse + 58 original bytes + 22 exact projected active originals + two scoped retrievals using the isolated synthetic embedding peer.',flush=True)
+
+
     finally:
         # Only our isolated, short-lived synthetic credential is removed.
         secret_path.unlink()
