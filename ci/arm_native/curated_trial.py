@@ -171,17 +171,22 @@ def run_curated(*,mounted,did,principal,docs,manifest,retained,updates,api,js,au
     # The original factory's standing scope excludes historically consumed eight.
     # These synthetic markers represent unchanged earlier revisions, never new scope.
     historical=frozenset((p,h(docs[p])) for p in sorted(curated)[:8])
-    statuses=[];cancelled=ThreadEvent()
+    statuses=[];cancelled=ThreadEvent();clock_sample={'capture':False,'first':None,'steady':None}
+    def original_clock():
+        now=int(time.time())
+        if clock_sample['capture'] and clock_sample['first'] is None:clock_sample['first']=now
+        return now
     def record_status(x):
         status=x.get('status','unknown');statuses.append(status)
         if status=='embedding_scope_denied' and x.get('reason') in ('queue_observation_error','queue_scope','source_observation_error','source_projection'):
             print('Fixture guarded embedding denied: '+x['reason'],flush=True)
         if status in ('verified_active_event','no_change'):
             print('PASS: original scheduler status '+status+'; verified events='+str(len(catalog.chain)),flush=True)
-        if status=='no_change' and len(catalog.chain)==6:cancelled.set()
+        if status=='no_change' and len(catalog.chain)==6:
+            clock_sample['steady']=(clock_sample['first'],wiring.scheduler.next_at);cancelled.set()
         if status.startswith(('hold_','not_sent_')) or status in ('held_terminal_path_other_sources_current','embedding_scope_denied'):
             print('Fixture original scheduler first hold: '+status+' '+str(x.get('error_type','')),flush=True);cancelled.set()
-    wiring=ExistingOwnerWiring(dataset=did,principal=principal,identity=identity,original_graph=graph,mounted=mounted,stock_run=stock_run,probe_exec=probe_exec,task_metadata=task_metadata,owner_live=live,observe_identity=lambda:identity if live() else '',source_read=source_read,source_digests=source_digests,standing_policy=policy,read_policy=read_policy,authorize_event=authorize,verify_authority=verify_authority,scope_factory=scope_factory,journal_for=lambda e:EventJournal(root,e),prior_scope_events=historical,citation_readback=citations,record_status=record_status,question=lambda e:source[e.path].decode().splitlines()[0].lstrip('# ').strip(),clock=lambda:int(time.time()),cold_result=cold)
+    wiring=ExistingOwnerWiring(dataset=did,principal=principal,identity=identity,original_graph=graph,mounted=mounted,stock_run=stock_run,probe_exec=probe_exec,task_metadata=task_metadata,owner_live=live,observe_identity=lambda:identity if live() else '',source_read=source_read,source_digests=source_digests,standing_policy=policy,read_policy=read_policy,authorize_event=authorize,verify_authority=verify_authority,scope_factory=scope_factory,journal_for=lambda e:EventJournal(root,e),prior_scope_events=historical,citation_readback=citations,record_status=record_status,question=lambda e:source[e.path].decode().splitlines()[0].lstrip('# ').strip(),clock=original_clock,cold_result=cold)
     def report_failure(label,callback):
         def checked(*args,**kwargs):
             try:
@@ -193,6 +198,12 @@ def run_curated(*,mounted,did,principal,docs,manifest,retained,updates,api,js,au
                 location=next((f'{Path(f.filename).name}:{f.name}:{f.lineno}' for f in reversed(frames) if Path(f.filename).name.startswith('internal_event_') or Path(f.filename).parent.name=='ragbridge' or Path(f.filename).name=='curated_trial.py'),'outside reviewed fixture modules')
                 print('Fixture original callback held: '+label+' '+type(e).__name__+' '+location,flush=True);raise
         return checked
+    original_tick=wiring.scheduler.tick
+    def trace_tick():
+        clock_sample['capture']=True;clock_sample['first']=None
+        try:return original_tick()
+        finally:clock_sample['capture']=False
+    wiring.scheduler.tick=trace_tick
     wiring.scheduler.step=report_failure('event_step',wiring.scheduler.step)
     wiring.scheduler.observe=report_failure('native_observation',wiring.scheduler.observe)
     wiring.executor.queue=report_failure('queue_scope',wiring.executor.queue)
@@ -213,5 +224,5 @@ def run_curated(*,mounted,did,principal,docs,manifest,retained,updates,api,js,au
     witness=(sorted(updates)[0],sorted(set(graph)-set(updates))[0])
     for path in witness:cache.discard((current[path]['id'],current[path]['sha256']))
     require(citations(current)['items']=={k:h(v) for k,v in source.items()},'promoted source exact citations and two fresh native witnesses')
-    require(wiring.scheduler.tick()['status']=='not_due' and 590<=wiring.scheduler.next_at-time.time()<=600,'exact original 600-second steady scheduling')
+    scheduled=clock_sample['steady'];require(scheduled is not None and scheduled[0] is not None and scheduled[1]==scheduled[0]+600 and wiring.scheduler.next_at==scheduled[1] and wiring.scheduler.tick()['status']=='not_due','exact original 600-second steady scheduling from same tick clock')
     print('PASS: exact former 600-second scheduler, six native gated normal dispatch promotions, 58 verified originals and 22 current search scope.',flush=True)
