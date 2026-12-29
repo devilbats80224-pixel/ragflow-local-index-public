@@ -154,6 +154,14 @@ class EmptyNative(unittest.TestCase):
                             ROOT,{'PATH':os.defpath}),('nginx_starting',))
         self.assertEqual(len(arm.safe_native_stages([b'Starting nginx...',b'Starting RAGFlow go server...']*200)),12)
 
+    def test_current_exact_official_console_timestamp_and_safe_error_classification(self):
+        head=b'2026-12-29 10:28:23.829+00:00\t'
+        lines=[head+b'fatal\tapi_server_9380\tFailed to initialize database\t{"error":"PRIVATE"}',
+               head+b'error\tapi_server\tFailed to initialize configuration, private detail',
+               head+b'info\tapi_server\tnoise\t{"error":"Failed to initialize database"}',
+               b'Failed to resolve log level: private detail']
+        self.assertEqual(arm.safe_native_stages(lines),('database_init_failed','config_init_failed','log_level_config_failed'))
+
     def test_exact_named_zap_error_prefix_and_deepdoc_fatal(self):
         head=b'2026-12-20T04:21:31.166Z\t'
         failed=b'Failed to register in-process DeepDoc backend'

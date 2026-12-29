@@ -136,7 +136,7 @@ def safe_native_stages(lines):
         tag=SHELL_STAGES.get(line)
         fields=line.split(b'\t',4)
         if tag is None and len(fields)>=4 and re.fullmatch(
-                rb'\d{4}-\d{2}-\d{2}T[0-9:.+-]+Z?',fields[0]):
+                rb'\d{4}-\d{2}-\d{2}[T ][0-9:.+-]+Z?',fields[0]):
             level,logger,message = fields[1:4]
             named=logger in NATIVE_LOGGERS
             # Upstream uses .Named with no zap.AddCaller; permit known caller
@@ -158,6 +158,12 @@ def safe_native_stages(lines):
             if m:
                 code=int(m[1])
                 tag=f'native_api_exit_{code}' if code in NATIVE_CODES else 'native_api_exit_unclassified'
+        if tag is None and line.startswith(b'Failed to resolve log level: '):
+            tag='log_level_config_failed'
+        if tag is None and line.startswith(b'Failed to parse arguments: '):
+            tag='arguments_config_failed'
+        if tag is None and line.startswith(b'Failed to start api server: '):
+            tag='early_local_variables_failed'
         if tag is None and line.startswith(b'Failed to start API server: '):
             tag='native_api_start_failed'
         if tag is None and re.fullmatch(rb'Failed to resolve API server port: [0-9]{1,5}',line):
@@ -470,6 +476,15 @@ def main():
                     if terminal:
                         observations='; '.join(f'{r}={o}' for r,o in sorted(observed.items()))
                         raise Hold('first terminal native role(s): '+','.join(sorted(terminal))+'; '+observations+'; native stages: '+stage_summary())
+                    # Permanent stock configuration/model failures cannot become healthy
+                    # by waiting for dependencies. Only fixed repeated labels are terminal.
+                    if owner_fixture:
+                        tags=stage_summary().split(',')
+                        permanent={'deepdoc_not_serving','deepdoc_concurrency_failed','deepdoc_cpu_cores_failed',
+                                   'deepdoc_config_failed','log_level_config_failed','arguments_config_failed'}
+                        confirmed=next((tag for tag in tags if tag in permanent and tags.count(tag)>=2),None)
+                        if confirmed:
+                            raise Hold('repeat permanent stock startup failure: '+confirmed+'; native stages: '+','.join(tags))
                     next_role_check=time.monotonic()+12
                 ok,summary=health_probe(80)
                 if ok:
