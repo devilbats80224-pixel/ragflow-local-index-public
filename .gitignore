@@ -92,3 +92,6 @@
 !/ci/curated_original/new-private-index-stdin-envelope.py
 !/ci/curated_original/new-private-index-route-candidate-paged.py
 !/tests/test_exact_scoped_transport.py
+
+!/macos/active_reader_handoff.py
+!/tests/test_active_reader_handoff.py
