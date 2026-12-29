@@ -16,8 +16,11 @@ import time
 HERE = Path(__file__).parent
 GIB = 1 << 30
 ROLES = {'ragflow-cpu':896, 'mysql':640, 'es01':1152, 'minio':256, 'kvrocks':256, 'nats':128}
+# Stock NATS reserves 1 GiB for each file stream at bootstrap. tmpfs size is
+# a sparse maximum, not allocation; the 128 MiB cgroup remains unchanged.
+# Eight GiB capacity admits stock reservations without persistent volumes.
 DATA = {'mysql':('/var/lib/mysql',384), 'es01':('/usr/share/elasticsearch/data',640),
-        'minio':('/data',128), 'kvrocks':('/var/lib/kvrocks',128), 'nats':('/data',64)}
+        'minio':('/data',128), 'kvrocks':('/var/lib/kvrocks',128), 'nats':('/data',8192)}
 HEALTH = {'db','redis','doc_engine','storage','message_queue','status'}
 PIN = re.compile(r'sha256:[a-f0-9]{64}\Z')
 OWNER = 'org.ragflow.synthetic-run'

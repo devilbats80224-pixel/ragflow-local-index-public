@@ -154,6 +154,15 @@ class EmptyNative(unittest.TestCase):
                             ROOT,{'PATH':os.defpath}),('nginx_starting',))
         self.assertEqual(len(arm.safe_native_stages([b'Starting nginx...',b'Starting RAGFlow go server...']*200)),12)
 
+    def test_stock_nats_reserves_capacity_for_official_file_streams(self):
+        pins=json.loads((arm.HERE/'pins.json').read_text())
+        built,_=arm.build('fixture',pins,lambda n,b:'/scratch/'+n)
+        svc=built['services']['nats']
+        self.assertGreaterEqual(arm.DATA['nats'][1],8192)
+        self.assertEqual(svc['mem_limit'],128*2**20)
+        self.assertEqual(svc['tmpfs'],['/data:size=8192m,nosuid,nodev'])
+        self.assertNotIn('volumes',svc)
+
     def test_current_exact_official_console_timestamp_and_safe_error_classification(self):
         head=b'2026-12-29 10:28:23.829+00:00\t'
         lines=[head+b'fatal\tapi_server_9380\tFailed to initialize database\t{"error":"PRIVATE"}',
