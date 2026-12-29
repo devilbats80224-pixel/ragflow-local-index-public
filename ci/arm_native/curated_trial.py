@@ -21,6 +21,7 @@ from ragbridge.formal_owner import EmbeddingGate
 from ragbridge.formal_model_pump import FormalRelayEpochBridge,model_pump
 from ragbridge.relay_maintenance import attach_existing_relay
 from ragbridge.owner_event_lifecycle import Authorization,EventJournal
+from ragbridge.active_handoff_boundary import snapshot,recovery_classification
 from ragbridge.owner_cold_queue import PROBE_SOURCE as NAMED
 from ragbridge.owner_queue_claim import PROBE_SOURCE as TASKS
 
@@ -210,7 +211,10 @@ def run_curated(*,mounted,did,principal,docs,manifest,retained,updates,api,js,au
     wiring.executor.parse_readback=report_failure('parse_readback',wiring.executor.parse_readback)
     wiring.scheduler.citations=report_failure('native_citation',wiring.scheduler.citations)
     wiring.scheduler.archive=report_failure('native_archive',wiring.scheduler.archive)
-    require(wiring.view.verify_archive(archive,require_parsed=True)==h(pack(archive)),'true parsed baseline 52 native originals')
+    prior_catalog=wiring.view.verify_archive(archive,require_parsed=True)
+    require(prior_catalog==h(pack(archive)),'true parsed baseline 52 native originals')
+    prior_journal=snapshot(root)
+    require(recovery_classification(prior_journal,root,prior_catalog,prior_catalog)=='candidate_preappend_unchanged','before native append journal/catalog boundary')
     print('PASS: exact former ExistingOwnerWiring admitted independently verified synthetic cold archive 52.',flush=True)
     # Execute the original owner loop, not just a replacement tick loop.
     thread=Thread(target=wiring.run_existing,args=(cancelled,lambda:live(),lambda:live()),daemon=True)
@@ -219,7 +223,10 @@ def run_curated(*,mounted,did,principal,docs,manifest,retained,updates,api,js,au
     require(not thread.is_alive() and statuses and statuses[-1]=='no_change','original scheduler outcome: '+str(statuses[-1] if statuses else 'no_status'))
     require(len(catalog.chain)==6 and len(catalog.archive)==58 and len(catalog.graph())==22,'six original scheduler verified promotions')
     require(sum(graph[k]!=catalog.graph()[k] for k in graph)==6 and all(catalog.graph()[k]['sha256']==h(source[k]) for k in graph),'exact changed paths')
-    require(wiring.view.verify_archive(catalog.archive,require_parsed=True)==h(pack(catalog.archive)),'58 exact retained native originals')
+    new_catalog=wiring.view.verify_archive(catalog.archive,require_parsed=True)
+    require(new_catalog==h(pack(catalog.archive)),'58 exact retained native originals')
+    require(recovery_classification(prior_journal,root,prior_catalog,new_catalog)=='preserve_and_reconcile','after native append must preserve journal and reconcile, never restore stale projection')
+    print('PASS: actual isolated native 52→58 first-append boundary preserves original journal and new physical originals.',flush=True)
     current=catalog.graph()
     witness=(sorted(updates)[0],sorted(set(graph)-set(updates))[0])
     for path in witness:cache.discard((current[path]['id'],current[path]['sha256']))
