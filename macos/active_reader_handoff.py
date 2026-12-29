@@ -77,7 +77,7 @@ class ActiveStandby:
         need(check['verify_existing_python'](self.plan) and check['verify_package'](self.bundle,self.plan) and check['verify_local_inputs'](self.plan))
         tx=self.i['registered_rebind_transaction'](self.bundle,self.digest)
         need(not tx.exists() and all(not os.path.lexists(self.base/('.'+n+s+tx.name)) for n in self.names.values() for s in ('.prior-','.candidate-')))
-        need(not any(os.path.lexists(self.bundle/n) for n in ('install-transition.json','install-committed.json','install-rolled-back.json','boot-stage.jsonl')) and not os.path.lexists(self.plan['receipt_path']))
+        need(not any(os.path.lexists(self.bundle/n) for n in ('install-transition.json','install-committed.json','install-rolled-back.json','boot-stage.jsonl','active-readonly-rehearsal.json')) and not os.path.lexists(self.plan['receipt_path']))
 
     def active_snapshot(self):
         from ragbridge.mac_owner_authority import parent_executable,registered_pid
@@ -128,13 +128,15 @@ class ActiveStandby:
 
     def new_ready(self):
         from ragbridge.mac_owner_authority import registered_pid
-        r=self.i['read'](Path(self.plan['receipt_path']));ready=json.loads(r);commit=json.loads(self.i['read'](self.bundle/'install-committed.json'))
+        r=self.i['read'](Path(self.plan['receipt_path']));ready=json.loads(r);commit_raw=self.i['read'](self.bundle/'install-committed.json');commit=json.loads(commit_raw)
         need(commit['plan']==self.digest and commit['receipt_sha256']==sha(r) and ready['writer_enabled'] is False and ready['stock_originals']==22 and ready['physical_originals']==self.plan['physical_count'] and ready['native_citations']==2)
         need(self.i['same'](self.desc,self.candidate_sha,commit['candidate_pin']) and registered_pid(self.registered(),str(self.desc),ready['helper_pid']))
         z=self.socket.lstat();peer=[z.st_dev,z.st_ino,ready['pid']];need(stat.S_ISSOCK(z.st_mode) and peer[:2]==ready['socket'])
         tx=self.i['registered_rebind_transaction'](self.bundle,self.digest);records=json.loads(self.reg_read(tx/'intent.json'));need(set(records)==set(self.names) and all(records[k]['before']==self.plan['registered_expected'][k] for k in self.names));need(self.registered_current()=={k:records[k]['after'] for k in self.names})
         currentfiles={k:self.reg_read(self.base/n) for k,n in self.names.items()};need(self.change_peer(currentfiles,peer,*peer)==currentfiles)
         observed=observe_cohort(self.plan);before=self.plan['cohort_before'];need(all(observed[k]==before[k] for k in before if k!='relay') and observed['relay']==before['relay']|{'instance':ready['relay']} and observed['relay']['instance']!=before['relay']['instance'])
+        # This is evidence of the actual read-only rehearsal, never write authority.
+        self._rehearsal={'plan':self.digest,'coordinator':self.coordinator_sha,'native_receipt_sha':sha(r),'install_commit_sha':sha(commit_raw),'descriptor_sha':self.candidate_sha,'descriptor_pin':commit['candidate_pin'],'registered_sha':sha(stable({k:records[k]['after'] for k in self.names})),'peer':peer,'helper_pid':ready['helper_pid'],'cohort_sha':sha(stable(observed)),'archive_sha':sha(stable(self.plan['retained'])),'journal_sha':self.plan['journal_sha256'],'stock_originals':22,'physical_originals':self.plan['physical_count'],'native_citations':2,'writer_enabled':False,'six_roles_unchanged':True,'same_relay_id':True,'observed_at':int(time.time())}
         return True
 
     def handoff(self,approval_fingerprint):
@@ -151,7 +153,15 @@ class ActiveStandby:
         def activate(deadline):
             result=self.invoke('--preview',deadline);d=json.loads(result.stdout);need(d['candidate_sha256']==self.candidate_sha and d['prior_inactive'] is True and d['writer_enabled'] is False)
             self.invoke('--install',deadline);return True
-        return controlled_handoff(preflight,stop,self.stopped,activate,self.new_ready)
+        need(controlled_handoff(preflight,stop,self.stopped,activate,self.new_ready))
+        # Only the actually successful native branch can persist this single
+        # immutable read-only fact. Re-check the published peer before writing;
+        # a missing record can never be inferred or fabricated in another run.
+        from ragbridge.mac_owner_authority import registered_pid
+        proof=self._rehearsal;z=self.socket.lstat()
+        need(proof['writer_enabled'] is False and [z.st_dev,z.st_ino]==proof['peer'][:2] and registered_pid(self.registered(),str(self.desc),proof['helper_pid']) and self.i['same'](self.desc,proof['descriptor_sha'],proof['descriptor_pin']))
+        self.i['write_new'](self.bundle/'active-readonly-rehearsal.json',stable(proof|{'prior_live_sha':sha(stable(prior))}))
+        return True
 
 
 def main(argv):
