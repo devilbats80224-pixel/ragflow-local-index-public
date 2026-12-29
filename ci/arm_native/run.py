@@ -206,7 +206,10 @@ def bounded_owned_stage_probe(args, cwd, env, timeout=6):
 def admit(arch, cores, docker_major, memory_mib, disk, floor):
     if arch not in {'arm64','aarch64'} or cores < 4 or docker_major < 28:
         raise Hold('host ARM64, four cores and Docker Engine 28 required')
-    if memory_mib < sum(ROLES.values()) + 1536 + sum(x[1] for x in DATA.values()):
+    # Preserve all prior scratch reserve; NATS tmpfs capacity is capped by its
+    # cgroup's independently enforced actual allocation limit (128 MiB).
+    scratch = sum((min(x[1],ROLES[role]) if role=='nats' else x[1]) for role,x in DATA.items())
+    if memory_mib < sum(ROLES.values()) + 1536 + scratch:
         raise Hold('insufficient memory for role limits, bounded scratch and reserve')
     if disk < floor * GIB:
         raise Hold('insufficient free disk on Docker filesystem')
