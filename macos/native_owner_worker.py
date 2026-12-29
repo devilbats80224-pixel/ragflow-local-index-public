@@ -58,15 +58,22 @@ def main(path,digest):
     expected=plan['cohort_before'];need(set(expected)==set(ROLES) and cohort.observe()==expected)
     current_expected=[expected]
     def current():
-        try:return authority.current() and journal.current() and cohort.observe()==current_expected[0]
+        try:return authority.current() and journal.current() and cohort.local_host()
         except Exception:return False
+    def full_current():
+        try:return current() and cohort.observe()==current_expected[0]
+        except Exception:return False
+    def role_read(role):
+        target=current_expected[0][role];m,network=cohort.metadata(target['id']);state=m['state'];running=state['Status']=='running'
+        a={'id':m['id'],'image':m['image'],'mount':cohort.digest(m['mounts']),'network':network,'config':cohort.digest([m['zone'],m['readonly'],m['restart'],m['uid'],m['labels']]),'state':'running' if running else 'stopped','instance':cohort.digest([m['id'],state['StartedAt'],state['Pid']]) if running else None}
+        need(a==target);return a
     def app():
-        a=cohort.observe()['app'];return {'id':a['id'],'instance':a['instance'],'state':a['state'],'owner_user':'root','portless':True,'isolated':True}
+        a=role_read('app');return {'id':a['id'],'instance':a['instance'],'state':a['state'],'owner_user':'root','portless':True,'isolated':True}
     binding=plan['owner_binding'];principal=binding['principal']
     need(principal['runtime']==expected['app']['instance'])
     def stock_factory(live):return StockOwnerAccess(prefix=r.PREFIX,app=expected['app']['id'],instance=principal['runtime'],dataset=principal['dataset'],owner_live=live,observe_app=app,prior=plan['prior'],verify_host=lambda prefix:tuple(prefix)==tuple(r.PREFIX) and cohort.local_host())
     def observe_relay():
-        m=cohort.observe()['relay'];cid=m['id'];need(cohort.local_host())
+        m=role_read('relay');cid=m['id'];need(cohort.local_host())
         fmt='{"state":{{json .State.Status}},"open_stdin":{{json .Config.OpenStdin}},"stdin_once":{{json .Config.StdinOnce}},"tty":{{json .Config.Tty}},"attach_stdin":{{json .Config.AttachStdin}},"attach_stdout":{{json .Config.AttachStdout}}}'
         streams=json.loads(subprocess.check_output(r.PREFIX+['inspect','-f',fmt,cid],env={},stderr=subprocess.DEVNULL,timeout=5))
         need(cohort.local_host());return {'id':cid,'instance':m['instance'],'streams':streams}
@@ -84,7 +91,7 @@ def main(path,digest):
         # No relay perturbation before exact 22 originals and native index readiness.
         check=session.originals_verified();need(check['active_originals']==22 and check['total_originals']==plan['physical_count'])
         rows=session.catalog();need(len(rows)==plan['physical_count'] and all(row.get('ingestion_status')=='COMPLETED' and type(row.get('chunk_count')) is int and row['chunk_count']>0 for row in rows))
-        session.ready_projection();need(journal.current())
+        session.ready_projection();need(full_current())
         with existing_model(plan['model_binary'],plan['model_sha256'],plan['model_dir'],str(Path.home()),current) as embed:
             # Refuse an independently active Docker CLI pump or maintenance task.
             names=subprocess.check_output(['/bin/ps','-axo','comm='],timeout=4,text=True).splitlines()
@@ -94,15 +101,15 @@ def main(path,digest):
             def spawn(args,**kw):need(cohort.local_host() and current());return subprocess.Popen(args,env={},**kw)
             with attach_existing_relay(directory=plan['owner_directory'],label=LABEL+'.pump',docker_prefix=r.PREFIX,container_id=relay['id'],expected_instance=relay['instance'],observe=observe_relay,authorized=current,prior_client_disconnected=False,spawn=spawn) as (pump,live):
                 scope=QueryScope();thread=threading.Thread(target=relay_pump,args=(pump,scope,embed,live),daemon=True);thread.start()
-                reader=NativeReaderService(session=session,active=plan['active'],source_root=plan['source_root'],original_mcp=r.pure_reader()['mcp'],original_independent=original_independent,changed=frozenset(plan['changed']),query_scope=scope)
+                reader=NativeReaderService(session=session,active=plan['active'],source_root=plan['source_root'],original_mcp=r.pure_reader()['mcp'],original_independent=original_independent,changed=frozenset(plan['changed']),query_scope=scope,cohort_guard=full_current)
                 reader.prepublish()
                 def monitor():
-                    while not cancelled.wait(1):
-                        if not current() or pump.poll() is not None or not thread.is_alive():cancelled.set();return
+                    while not cancelled.wait(10):
+                        if not full_current() or pump.poll() is not None or not thread.is_alive():cancelled.set();return
                 threading.Thread(target=monitor,daemon=True).start()
                 def verify_socket():
                     try:
-                        ready_current=reader.finish_socket_witnesses(lambda req:call(r.SOCKET,req));need(current());ready_receipt(ready_current)
+                        ready_current=reader.finish_socket_witnesses(lambda req:call(r.SOCKET,req));need(full_current());ready_receipt(ready_current)
                     except Exception:cancelled.set()
                 reader.serve(r.SOCKET,cancelled,lambda:threading.Thread(target=verify_socket,daemon=True).start())
                 need(not os.path.lexists(r.SOCKET))

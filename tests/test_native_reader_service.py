@@ -35,7 +35,7 @@ class NativeServiceHistoricalGate(unittest.TestCase):
      ans=call({'jsonrpc':'2.0','id':reqid,'method':'tools/call','params':{}})
      if ans.get('result')!='fixture old 0':return False
     return True
-   reader=NativeReaderService(session=session,active=active,source_root=root,original_mcp=mcp,original_independent=independent,changed={active['n0.md']['digest']},query_scope=QueryScope())
+   reader=NativeReaderService(session=session,active=active,source_root=root,original_mcp=mcp,original_independent=independent,changed={active['n0.md']['digest']},query_scope=QueryScope(),cohort_guard=lambda:True)
    (root/'n0.md').write_bytes(b'updated');reader.prepublish()
    cancel=threading.Event();ready=threading.Event();path=root/'r.sock'
    t=threading.Thread(target=reader.serve,args=(path,cancel,ready.set));t.start()
