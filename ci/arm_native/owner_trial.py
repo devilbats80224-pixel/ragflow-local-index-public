@@ -189,7 +189,7 @@ def run(*,docker,owned,by_role,network,fixture_name,temp,file,sterile,netinfo):
         stock_before=observe_app();require(stock_before['state']=='running' and stock_before['portless'] and stock_before['isolated'],'fixture stock ports')
         from scoped_transport_fixture import fixture_transport
         try:
-            transport=fixture_transport(docker=docker,app=app,owned=owned,network=network,fixture_name=fixture_name,netinfo=netinfo,observe_app=observe_app,expected=stock_before,auth=auth,dataset=did)
+            transport=fixture_transport(docker=docker,app=app,probe=model,owned=owned,network=network,fixture_name=fixture_name,netinfo=netinfo,observe_app=observe_app,expected=stock_before,auth=auth,dataset=did)
             native=transport('original',f'/api/v1/datasets/{did}/documents/{first_id}','GET',None,None,(first_id,),False,None).stdout
             require(native==docs[first_name],'early exact original scoped transport native readback')
         except Exception as e:

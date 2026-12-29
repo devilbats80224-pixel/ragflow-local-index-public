@@ -25,4 +25,4 @@ class ExactTransport(unittest.TestCase):
         with self.assertRaises(ValueError):self.scope['prepare'](self.packet,'192.0.2.1','192.0.2.0/28')
     def test_fixture_adapter_refuses_any_local_or_other_runner(self):
         # Intentionally no credentials or actual Docker functions supplied.
-        with self.assertRaises(RuntimeError):fixture_transport(docker=None,app=None,owned=None,network=None,fixture_name='',netinfo=None,observe_app=None,expected=None,auth=None,dataset=None)
+        with self.assertRaises(RuntimeError):fixture_transport(docker=None,app=None,probe=None,owned=None,network=None,fixture_name='',netinfo=None,observe_app=None,expected=None,auth=None,dataset=None)

@@ -32,7 +32,7 @@ def source_code():
     return composed
 
 
-def fixture_transport(*,docker,app,owned,network,fixture_name,netinfo,observe_app,expected,auth,dataset):
+def fixture_transport(*,docker,app,probe,owned,network,fixture_name,netinfo,observe_app,expected,auth,dataset):
     require(os.getenv('GITHUB_ACTIONS')=='true' and os.getenv('RUNNER_ENVIRONMENT')=='github-hosted' and os.getenv('RUNNER_OS')=='Linux' and os.getenv('RUNNER_ARCH')=='ARM64','hosted ARM only')
     require(fixture_name.startswith('ragflow-arm-empty-') and network==fixture_name+'_internal','isolated fixture identity')
     require(type(auth) is str and auth.startswith('Bearer ') and re.fullmatch(r'ragflow-[A-Za-z0-9_-]{12,175}',auth[7:]),'synthetic test-only credential shape')
@@ -41,20 +41,26 @@ def fixture_transport(*,docker,app,owned,network,fixture_name,netinfo,observe_ap
     def pin(p):
         s=p.lstat();return (s.st_dev,s.st_ino,s.st_mode,s.st_uid)
     pins=(pin(executable),pin(sock));require(stat.S_ISSOCK(sock.lstat().st_mode),'exact local fixture socket')
-    data=json.loads(docker('fixture exact scoped transport app','inspect','--format','[{{json .Image}},{{json .NetworkSettings.Networks}}]',app))
-    image,networks=data;require(re.fullmatch(r'sha256:[a-f0-9]{64}',image) and set(networks)=={network},'pinned fixture probe image and network')
+    data=json.loads(docker('fixture exact scoped transport app','inspect','--format','{{json .NetworkSettings.Networks}}',app))
+    networks=data;require(set(networks)=={network},'exact original fixture app network')
+    require(owned(probe),'existing fixture Python probe image owner')
+    image,probe_network=json.loads(docker('fixture existing pinned Python image','inspect','--format','[{{json .Image}},{{json .NetworkSettings.Networks}}]',probe))
+    require(re.fullmatch(r'sha256:[a-f0-9]{64}',image) and set(probe_network)=={network},'pinned existing fixture Python image and network')
+    arch,digests=json.loads(docker('fixture pinned Python probe proof','image','inspect','--format','[{{json .Architecture}},{{json .RepoDigests}}]',image))
+    require(arch=='arm64' and any(x.endswith('@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64') for x in digests),'existing public Python fixture image digest')
     ipam=json.loads(docker('fixture exact scoped transport network','network','inspect','--format','{{json .IPAM.Config}}',network))
     require(type(ipam) is list and len(ipam)==1,'single private subnet')
     host=ipaddress.IPv4Address(networks[network]['IPAddress']);subnet=ipaddress.IPv4Network(ipam[0]['Subnet'])
     require(host in subnet and subnet.subnet_of(ipaddress.IPv4Network('10.0.0.0/8')) and subnet.prefixlen==28,'synthetic original private destination')
     prefix=[str(executable),'--host','unix://'+str(sock)]
     def verify():
-        return pins==(pin(executable),pin(sock)) and owned(app) and netinfo()['Internal'] is True and observe_app()==expected
+        return pins==(pin(executable),pin(sock)) and owned(app) and owned(probe) and netinfo()['Internal'] is True and observe_app()==expected
     invocation=PinnedDockerInvocation(prefix,verify)
-    # Fixture app image has its own entrypoint; /usr/bin/env invokes the exact
-    # original Python command. A fixture-owned transient probe is --rm, never
+    # Reuse the already pulled and running pinned Python fixture image, not
+    # the app image whose Python is unavailable to uid 65534. The original
+    # Python command runs directly. A fixture-owned transient probe is --rm, never
     # a persistent service, never publishes a port or joins another network.
-    cmd=prefix+['run','--rm','-i','--pull','never','--network',network,'--read-only','--cap-drop','ALL','--security-opt','no-new-privileges','--user','65534:65534','--entrypoint','/usr/bin/env','--label','fixture.original.scoped.transport='+fixture_name,'--label','org.ragflow.synthetic-run='+fixture_name,'--label','com.docker.compose.project='+fixture_name,image,'python','-I','-B','-c',source_code(),str(host),str(subnet)]
+    cmd=prefix+['run','--rm','-i','--pull','never','--network',network,'--read-only','--cap-drop','ALL','--security-opt','no-new-privileges','--user','65534:65534','--label','fixture.original.scoped.transport='+fixture_name,'--label','org.ragflow.synthetic-run='+fixture_name,'--label','com.docker.compose.project='+fixture_name,image,'python','-I','-B','-c',source_code(),str(host),str(subnet)]
     def diagnose_read(packet, response):
         # The original envelope intentionally emits only a generic refusal.
         # A second GET of the same synthetic fixture may identify a fixed stage;
