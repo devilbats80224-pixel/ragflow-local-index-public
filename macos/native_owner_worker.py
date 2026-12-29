@@ -48,6 +48,38 @@ def verify_existing_python(plan):
     return exact_original_python_contract(module,plan['python'],plan['python_sha256'])
 
 
+def verify_package(bundle,plan):
+    """The exact same local package gate used by preview and the approved worker."""
+    need(Path(__file__).resolve()==bundle/'native_owner_worker.py');pinned(Path(__file__).resolve(),plan['worker_sha256'])
+    modules=plan['modules'];actual={str(p.relative_to(bundle)) for p in (bundle/'ragbridge').glob('*.py')}
+    need(type(modules) is dict and set(modules)==actual)
+    for name,sha in modules.items():pinned(bundle/name,sha)
+    return True
+
+
+def verify_local_inputs(plan):
+    """Only pinned local files and credential metadata; never acquire a lease or authenticate."""
+    from ragbridge.mac_owner_authority import JournalPin
+    from ragbridge.native_owner_supervisor import directory_identity,credential_identity
+    original=Path(plan['original_release']);raw=pinned(original,plan['original_release_sha256'])
+    spec=importlib.util.spec_from_file_location('_reviewed_original_static',original);need(spec is not None)
+    r=importlib.util.module_from_spec(spec);exec(compile(raw,str(original),'exec'),r.__dict__)
+    need(r.LABEL==plan['label'] and r.SOCKET==Path.home()/'.local-ragflow-reader-v1/g254-reader.sock')
+    witness=pinned(Path(plan['witness_source']),plan['witness_source_sha256'])
+    need(callable(r.subset_program(witness,plan['witness_source_sha256'],{'witnesses_from_rows'},{'need':r.need})['witnesses_from_rows']))
+    need(callable(r.pure_reader()['mcp']))
+    binding=plan['owner_binding']
+    need(directory_identity(plan['owner_directory'])==tuple(binding['directory_pin']))
+    need(credential_identity(plan['credential_path'])==tuple(binding['credential_pin']))
+    need(JournalPin(Path(plan['journal_root']),plan['journal_sha256']).current())
+    model=Path(plan['model_binary']);root=Path(plan['model_dir'])
+    need(model.is_absolute() and model.resolve()==model and root.is_absolute() and root.resolve()==root and root.is_dir())
+    a=model.stat();need(stat.S_ISREG(a.st_mode))
+    with model.open('rb') as f:actual=hashlib.file_digest(f,'sha256').hexdigest()
+    b=model.stat();need(actual==plan['model_sha256'] and (a.st_dev,a.st_ino,a.st_size,a.st_mtime_ns)==(b.st_dev,b.st_ino,b.st_size,b.st_mtime_ns))
+    return True
+
+
 CURRENT_STAGE='worker_entered'
 STAGES={'worker_entered','plan_verified','original_python_verified','package_verified','live_owner_verified','original_witness_verifier_verified','journal_cohort_verified','stock_identity_verified','physical_archive_verified','model_ready','relay_restart_verified','private_native_witnesses_verified','socket_witnesses_verified'}
 
@@ -68,10 +100,7 @@ def main(path,digest):
     required={'label','scope','writer_enabled','python','python_sha256','helper_sha256','worker_sha256','modules','original_release','original_release_sha256','owner_binding','cohort_plan','cohort_before','relay_restart_allowed','prior','active','retained','source_root','changed','credential_path','owner_directory','model_binary','model_sha256','model_dir','receipt_path','old_descriptor_sha256','old_descriptor_pin','installer_sha256','initial_graph','witness_source','witness_source_sha256','witness_paths','journal_root','journal_sha256','physical_count','registered_base','registered_expected','registered_previous_peer','independent_python_verifier_sha256'}
     need(set(plan)==required and plan['writer_enabled'] is False and plan['relay_restart_allowed'] is True and plan['scope']=='existing_read_only')
     stage(bundle,'plan_verified');need(verify_existing_python(plan));stage(bundle,'original_python_verified')
-    need(Path(__file__).resolve()==bundle/'native_owner_worker.py');pinned(Path(__file__).resolve(),plan['worker_sha256'])
-    modules=plan['modules'];actual={str(p.relative_to(bundle)) for p in (bundle/'ragbridge').glob('*.py')}
-    need(type(modules) is dict and set(modules)==actual)
-    for name,sha in modules.items():pinned(bundle/name,sha)
+    verify_package(bundle,plan)
     stage(bundle,'package_verified');sys.path.insert(0,str(bundle))
     from ragbridge.mac_owner_authority import MacLiveOwner,LABEL,JournalPin
     from ragbridge.native_owner_supervisor import cold_owner_readonly

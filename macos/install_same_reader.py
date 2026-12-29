@@ -109,6 +109,11 @@ def main(mode,path,digest,candidate_sha=None):
     need(same(descriptor,plan['old_descriptor_sha256'],plan['old_descriptor_pin']) and not os.path.lexists(socket_path))
     need(registered_preflight())
     old=read(descriptor);candidate=candidate_descriptor(old,helper,path,digest);cs=sha(candidate)
+    # Run the actual approved worker's static gate before any OS prompt or service mutation.
+    # Loading definitions under a non-main name cannot call the worker's entrypoint.
+    import runpy
+    checked=runpy.run_path(str(worker),run_name='_pinned_worker_preflight')
+    need(checked['verify_existing_python'](plan) is True and checked['verify_package'](bundle,plan) is True and checked['verify_local_inputs'](plan) is True)
     if mode=='--preview':
         need(no_pid(registered()) and path_matches(registered()))
         print(json.dumps({'status':'preview_only','label':LABEL,'candidate_sha256':cs,'prior_inactive':True,'relay_restart_allowed':True,'writer_enabled':False}));return
