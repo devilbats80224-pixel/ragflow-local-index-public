@@ -57,7 +57,9 @@ def main():
             try:
                 q=query();answer=q.communicate(timeout=8)[0].strip();need(answer==b'502','expected closed input after disconnect')
             finally:
-                p.terminate();p.wait(timeout=6)
+                p.terminate()
+                try:p.wait(timeout=3)
+                except subprocess.TimeoutExpired:p.kill();p.wait(timeout=3)
             need(observe()['instance']==r['instance'],'failed attach changed instance')
             print('PASS: one-stdin relay first query 200, duplicate guard refused; after client disconnect same running instance returns 502.',flush=True)
             # Only our fixture; never operate on any real relay.
