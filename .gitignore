@@ -98,5 +98,8 @@
 
 !/ragbridge/original_history_catalog.py
 
+!/macos/active_reader_handoff.py
+!/tests/test_active_reader_handoff.py
+
 !/ragbridge/curated_rehearsal_provider.py
 !/tests/test_curated_rehearsal_provider.py
