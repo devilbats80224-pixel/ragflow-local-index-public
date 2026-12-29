@@ -21,16 +21,58 @@ def pinned(path,expected,limit=8388608,system=False):
     finally:os.close(fd)
 
 
+def internal_bundle(bundle,home=None):
+    home=Path.home() if home is None else Path(home)
+    base=home/'MemoryHub/Obsidian/Qwen-RAGFlow-Pilot/recovery';bundle=Path(bundle)
+    need(base.resolve()==base and bundle.resolve()==bundle and bundle.parent==base and bundle.name.startswith('normal-reader-maintenance-'))
+    for d in (base,bundle):
+        z=d.lstat();need(stat.S_ISDIR(z.st_mode) and z.st_uid==os.getuid() and not z.st_mode&0o077)
+    return True
+
+
+def exact_original_python_contract(module,python,wanted):
+    # This is the one independently approved existing Python Framework, not
+    # a generic permission-mode exception or a different interpreter.
+    root=Path('/Library/Frameworks/Python.framework/Versions/3.12');p=root/'bin/python3.12'
+    need(module.ROOT==root and module.PYTHON==str(p) and python==str(p) and type(module.PINS) is dict
+         and set(module.PINS)=={p,root/'Python'} and module.PINS[p]==wanted and module.verify_independent_python(running=True) is True)
+    return True
+
+
+def verify_existing_python(plan):
+    original=Path(plan['original_release']).parent/'independent_python.py'
+    raw=pinned(original,plan['independent_python_verifier_sha256'])
+    module=importlib.util.module_from_spec(importlib.util.spec_from_loader('_approved_independent_python',loader=None))
+    module.__file__=str(original);exec(compile(raw,str(original),'exec'),module.__dict__)
+    need(Path(sys.executable).resolve()==Path(plan['python']).resolve())
+    return exact_original_python_contract(module,plan['python'],plan['python_sha256'])
+
+
+CURRENT_STAGE='worker_entered'
+STAGES={'worker_entered','plan_verified','original_python_verified','package_verified','live_owner_verified','original_witness_verifier_verified','journal_cohort_verified','stock_identity_verified','physical_archive_verified','model_ready','relay_restart_verified','private_native_witnesses_verified','socket_witnesses_verified'}
+
+def stage(bundle,name,held=False):
+    global CURRENT_STAGE
+    need(name in STAGES and internal_bundle(bundle))
+    p=Path(bundle)/'boot-stage.jsonl';fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_APPEND|os.O_NOFOLLOW,0o600)
+    try:
+        z=os.fstat(fd);need(stat.S_ISREG(z.st_mode) and z.st_uid==os.getuid() and not z.st_mode&0o077)
+        line=json.dumps({'phase':name,'held':bool(held),'time':int(time.time())},separators=(',',':')).encode()+b'\n'
+        need(os.write(fd,line)==len(line));os.fsync(fd)
+    finally:os.close(fd)
+    CURRENT_STAGE=name
+
+
 def main(path,digest):
-    path=Path(path);bundle=path.parent;raw=pinned(path,digest,131072);plan=json.loads(raw)
-    required={'label','scope','writer_enabled','python','python_sha256','helper_sha256','worker_sha256','modules','original_release','original_release_sha256','owner_binding','cohort_plan','cohort_before','relay_restart_allowed','prior','active','retained','source_root','changed','credential_path','owner_directory','model_binary','model_sha256','model_dir','receipt_path','old_descriptor_sha256','old_descriptor_pin','installer_sha256','initial_graph','witness_source','witness_source_sha256','witness_paths','journal_root','journal_sha256','physical_count','registered_base','registered_expected','registered_previous_peer'}
+    path=Path(path);bundle=path.parent;need(internal_bundle(bundle));stage(bundle,'worker_entered');raw=pinned(path,digest,131072);plan=json.loads(raw)
+    required={'label','scope','writer_enabled','python','python_sha256','helper_sha256','worker_sha256','modules','original_release','original_release_sha256','owner_binding','cohort_plan','cohort_before','relay_restart_allowed','prior','active','retained','source_root','changed','credential_path','owner_directory','model_binary','model_sha256','model_dir','receipt_path','old_descriptor_sha256','old_descriptor_pin','installer_sha256','initial_graph','witness_source','witness_source_sha256','witness_paths','journal_root','journal_sha256','physical_count','registered_base','registered_expected','registered_previous_peer','independent_python_verifier_sha256'}
     need(set(plan)==required and plan['writer_enabled'] is False and plan['relay_restart_allowed'] is True and plan['scope']=='existing_read_only')
-    need(Path(sys.executable).resolve()==Path(plan['python']).resolve());pinned(Path(sys.executable).resolve(),plan['python_sha256'],system=True)
+    stage(bundle,'plan_verified');need(verify_existing_python(plan));stage(bundle,'original_python_verified')
     need(Path(__file__).resolve()==bundle/'native_owner_worker.py');pinned(Path(__file__).resolve(),plan['worker_sha256'])
     modules=plan['modules'];actual={str(p.relative_to(bundle)) for p in (bundle/'ragbridge').glob('*.py')}
     need(type(modules) is dict and set(modules)==actual)
     for name,sha in modules.items():pinned(bundle/name,sha)
-    sys.path.insert(0,str(bundle))
+    stage(bundle,'package_verified');sys.path.insert(0,str(bundle))
     from ragbridge.mac_owner_authority import MacLiveOwner,LABEL,JournalPin
     from ragbridge.native_owner_supervisor import cold_owner_readonly
     from ragbridge.owner_stock_readback import StockOwnerAccess
@@ -40,7 +82,7 @@ def main(path,digest):
     from ragbridge.local_socket import call
     from ragbridge.owned_cohort_recovery import ROLES
     from ragbridge.owner_generation_guard import native_attested_citations
-    authority=MacLiveOwner(plan,path,digest)
+    authority=MacLiveOwner(plan,path,digest);stage(bundle,'live_owner_verified')
     original=Path(plan['original_release']);pinned(original,plan['original_release_sha256'])
     spec=importlib.util.spec_from_file_location('_reviewed_original_reader_release',original);need(spec is not None)
     r=importlib.util.module_from_spec(spec);spec.loader.exec_module(r)
@@ -54,9 +96,10 @@ def main(path,digest):
         need([x['sha256'] for x in witnesses]==expected)
         return native_attested_citations(graph,witnesses,call)
     journal=JournalPin(Path(plan['journal_root']),plan['journal_sha256'])
+    stage(bundle,'original_witness_verifier_verified')
     cohort=r.InternalCohort(plan['cohort_plan'],authority.current)
     expected=plan['cohort_before'];need(set(expected)==set(ROLES) and cohort.observe()==expected)
-    current_expected=[expected]
+    current_expected=[expected];stage(bundle,'journal_cohort_verified')
     def current():
         try:return authority.current() and journal.current() and cohort.local_host()
         except Exception:return False
@@ -89,31 +132,35 @@ def main(path,digest):
              credential_path=plan['credential_path'],credential_pin=tuple(binding['credential_pin']),expected_stock=binding['stock'],principal=principal,
              active=plan['active'],retained=plan['retained'],approve=authority.approve,current=lambda _:current(),stock_factory=stock_factory) as session:
         # No relay perturbation before exact 22 originals and native index readiness.
-        check=session.originals_verified();need(check['active_originals']==22 and check['total_originals']==plan['physical_count'])
+        stage(bundle,'stock_identity_verified');check=session.originals_verified();need(check['active_originals']==22 and check['total_originals']==plan['physical_count'])
         rows=session.catalog();need(len(rows)==plan['physical_count'] and all(row.get('ingestion_status')=='COMPLETED' and type(row.get('chunk_count')) is int and row['chunk_count']>0 for row in rows))
-        session.ready_projection();need(full_current())
+        session.ready_projection();need(full_current());stage(bundle,'physical_archive_verified')
         with existing_model(plan['model_binary'],plan['model_sha256'],plan['model_dir'],str(Path.home()),current) as embed:
+            stage(bundle,'model_ready')
             # Refuse an independently active Docker CLI pump or maintenance task.
             names=subprocess.check_output(['/bin/ps','-axo','comm='],timeout=4,text=True).splitlines()
             need(not any(Path(name.strip()).name=='docker' for name in names))
             current_expected[0]=restart_exact_relay(docker_prefix=r.PREFIX,expected=expected,observe_cohort=cohort.observe,verify_host=cohort.local_host,authorized=authority.current)
-            relay=current_expected[0]['relay'];need(observe_relay()['streams']['stdin_once'] is True)
+            stage(bundle,'relay_restart_verified');relay=current_expected[0]['relay'];need(observe_relay()['streams']['stdin_once'] is True)
             def spawn(args,**kw):need(cohort.local_host() and current());return subprocess.Popen(args,env={},**kw)
             with attach_existing_relay(directory=plan['owner_directory'],label=LABEL+'.pump',docker_prefix=r.PREFIX,container_id=relay['id'],expected_instance=relay['instance'],observe=observe_relay,authorized=current,prior_client_disconnected=False,spawn=spawn) as (pump,live):
                 scope=QueryScope();thread=threading.Thread(target=relay_pump,args=(pump,scope,embed,live),daemon=True);thread.start()
                 reader=NativeReaderService(session=session,active=plan['active'],source_root=plan['source_root'],original_mcp=r.pure_reader()['mcp'],original_independent=original_independent,changed=frozenset(plan['changed']),query_scope=scope,cohort_guard=full_current)
-                reader.prepublish()
+                reader.prepublish();stage(bundle,'private_native_witnesses_verified')
                 def monitor():
                     while not cancelled.wait(10):
                         if not full_current() or pump.poll() is not None or not thread.is_alive():cancelled.set();return
                 threading.Thread(target=monitor,daemon=True).start()
                 def verify_socket():
                     try:
-                        ready_current=reader.finish_socket_witnesses(lambda req:call(r.SOCKET,req));need(full_current());ready_receipt(ready_current)
+                        ready_current=reader.finish_socket_witnesses(lambda req:call(r.SOCKET,req));need(full_current());stage(bundle,'socket_witnesses_verified');ready_receipt(ready_current)
                     except Exception:cancelled.set()
                 reader.serve(r.SOCKET,cancelled,lambda:threading.Thread(target=verify_socket,daemon=True).start())
                 need(not os.path.lexists(r.SOCKET))
 
 if __name__=='__main__':
     try:main(sys.argv[1],sys.argv[2])
-    except Exception:raise SystemExit(1) from None
+    except Exception:
+        try:stage(Path(sys.argv[1]).parent,CURRENT_STAGE,held=True)
+        except Exception:pass
+        raise SystemExit(1) from None

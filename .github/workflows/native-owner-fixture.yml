@@ -3,6 +3,8 @@ on:
   pull_request:
     paths:
       - 'ragbridge/native_owner_supervisor.py'
+      - 'macos/native_owner_worker.py'
+      - 'macos/OwnerApproval.swift'
       - 'ci/arm_native/**'
       - '.github/workflows/native-owner-fixture.yml'
 permissions:
