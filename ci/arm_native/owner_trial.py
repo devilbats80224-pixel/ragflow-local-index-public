@@ -76,12 +76,15 @@ def run(*,docker,owned,by_role,network,fixture_name,temp,file,sterile,netinfo):
                 for line in header.splitlines()[1:] if b':' in line}
         return response,fields
 
-    def js(stage,method,path,auth=None,body=None):
+    def js(stage,method,path,auth=None,body=None,*,allow_empty=False):
         raw,headers=api(stage,method,path,auth,
                         json.dumps(body,separators=(',',':')).encode('ascii') if body is not None else None,
                         'application/json' if body is not None else None)
-        obj=json.loads(raw);require(type(obj) is dict and obj.get('code')==0,stage+' stock code')
-        return obj['data'],headers
+        try:obj=json.loads(raw)
+        except (ValueError,TypeError):raise FixtureHeld(stage+' stock JSON missing') from None
+        require(type(obj) is dict and obj.get('code')==0,stage+' stock code')
+        require(allow_empty or 'data' in obj,stage+' stock data missing')
+        return obj.get('data'),headers
 
     pub=file('fixture-public-encryption.pem',PUBLIC_RSA)
     password=secrets.token_urlsafe(24)
@@ -121,9 +124,10 @@ def run(*,docker,owned,by_role,network,fixture_name,temp,file,sterile,netinfo):
           '{"ports":{{json .HostConfig.PortBindings}},"mounts":{{json .Mounts}},"networks":{{json .NetworkSettings.Networks}}}',model))
     print('PASS: private fixture embedding started and inspected.',flush=True)
     require(not row['ports'] and not row['mounts'] and set(row['networks'])=={network} and netinfo()['Internal'] is True,'fixture embedding containment')
-    js('fixture Ollama provider','PUT','/api/v1/providers',login,{'provider_name':'Ollama'})
+    js('fixture Ollama provider','PUT','/api/v1/providers',login,{'provider_name':'Ollama'},allow_empty=True)
+    print('PASS: native provider creation response accepted.',flush=True)
     js('fixture Ollama instance','POST','/api/v1/providers/Ollama/instances',login,
-       {'instance_name':'fixture','base_url':'http://fixture-embed:11434','model_info':[{'model_name':'fixture-embedding','model_type':['embedding'],'max_tokens':8192}]})
+       {'instance_name':'fixture','base_url':'http://fixture-embed:11434','model_info':[{'model_name':'fixture-embedding','model_type':['embedding'],'max_tokens':8192}]},allow_empty=True)
     print('PASS: isolated model provider admitted through official owner API; synthetic vectors only.',flush=True)
 
 
