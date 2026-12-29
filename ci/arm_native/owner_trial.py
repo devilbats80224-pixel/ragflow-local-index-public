@@ -159,7 +159,7 @@ def run(*,docker,owned,by_role,network,fixture_name,temp,file,sterile,netinfo):
         stock_sha=sha(tar.extractfile(item).read());require(tar.next() is None,'stock archive cardinality')
     principal={'account':me['id'],'tenant':active['tenant_id'],'dataset':did,'owner':True,'permission':'me','existing_only':True,'runtime':stock_before['instance']}
     secret_path=Path(file('fixture-owner-protected',token))
-    del login,key,auth,token,password
+    del login,key,token,password
     def stock_factory(live):
         return StockOwnerAccess(prefix=prefix,app=app,instance=stock_before['instance'],dataset=did,
             owner_live=live,observe_app=observe_app,prior={'dataset_id':prior['id'],'dataset_name':prior['name']},
@@ -207,6 +207,32 @@ def run(*,docker,owned,by_role,network,fixture_name,temp,file,sterile,netinfo):
             require(owner.original_digest(did,first_id)==sha(docs[first_name]),'exact same stock reopen')
         require(observe_app()==stock_before,'stock unchanged after owner context')
         print('PASS: actual stock owner identity + exact 22 original SHA, foreign scope refused, duplicate owner refused, unparsed readiness held, same-label reopen; no native writer.',flush=True)
+        # The existing scheduler plans only the six changed members of its
+        # original 22-path scope. This isolated official stock fixture proves
+        # the native append/retention contract without enabling a live writer.
+        from ragbridge.owner_event_lifecycle import curated_diff
+        retained=manifest|upload({f'fixture-retained-{n:02d}.md':f'# Retained synthetic original {n}\n'.encode() for n in range(1,31)})
+        require(len(retained)==52,'fixture exact archived baseline')
+        updates={name:docs[name]+b'New synthetic revision.\n' for name in sorted(docs)[:6]}
+        graph={name:{'id':row['document'],'sha256':row['digest']} for name,row in manifest.items()}
+        current={name:sha(updates.get(name,raw)) for name,raw in docs.items()}
+        delta=curated_diff(did,graph,current,frozenset(docs))
+        require(delta['status']=='changed' and len(delta['events'])==6 and {e.path for e in delta['events']}==set(updates),'fixture exact curated changes')
+        require(curated_diff(did,graph,current|{'unapproved.md':sha(b'unapproved')},frozenset(docs))['status']=='hold_scope','fixture reject extra source')
+        appended=upload({e.native_name:updates[e.path] for e in delta['events']})
+        require(len(appended)==6 and set(appended).isdisjoint(retained),'fixture append name isolation')
+        after=retained|appended
+        require(len(after)==58 and len({v['document'] for v in after.values()})==58,'fixture retained archive and six new native identities')
+        with cold_owner_readonly(**(kwargs|{'retained':after})) as owner:
+            require(owner.originals_verified()=={'active_originals':22,'total_originals':58,'write_enabled':False},'fixture all originals preserved')
+            for e in delta['events']:
+                require(owner.original_digest(did,e.old_id)==e.old_sha and owner.original_digest(did,appended[e.native_name]['document'])==e.new_sha,'fixture old and new native exact bytes')
+            try:owner.ready_projection()
+            except (ProjectionHold,OwnerHold):pass
+            else:raise FixtureHeld('unparsed additions accepted before native verification')
+        require(observe_app()==stock_before,'fixture same stock after append')
+        print('PASS: actual stock append of six scoped synthetic revisions; all 52 retained originals plus six verified, existing active 22 retained and unparsed projection withheld.',flush=True)
+
     finally:
         # Only our isolated, short-lived synthetic credential is removed.
         secret_path.unlink()
