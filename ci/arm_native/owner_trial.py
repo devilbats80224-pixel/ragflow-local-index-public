@@ -241,8 +241,6 @@ def run(*,docker,owned,by_role,network,fixture_name,temp,file,sterile,netinfo):
                 require(owner.original_digest(did,first_id)==sha(docs[first_name]),'exact same stock reopen')
             require(observe_app()==stock_before,'stock unchanged after owner context')
             print('PASS: actual stock owner identity + exact 22 original SHA, foreign scope refused, duplicate owner refused, unparsed readiness held, same-label reopen; no native writer.',flush=True)
-            retained=manifest|upload({f'fixture-retained-{n:02d}.md':f'# Retained synthetic original {n}\n'.encode() for n in range(1,31)})
-            require(len(retained)==52,'fixture exact archived baseline')
             updates={name:docs[name]+f'Unique revised source {name}.\n'.encode() for name in sorted(docs)[:6]}
             def parse(ids):
                 js('fixture native baseline parse','POST',f'/api/v1/datasets/{did}/chunks',auth,{'document_ids':ids},allow_empty=True)
@@ -256,7 +254,13 @@ def run(*,docker,owned,by_role,network,fixture_name,temp,file,sterile,netinfo):
                     time.sleep(3)
                 raise FixtureHeld('fixture actual native baseline parse timed out')
             parse([first_id]);print('PASS: first native baseline parse through original normal chunks route.',flush=True)
-            parse(sorted(v['document'] for v in retained.values() if v['document']!=first_id))
+            parse(sorted(v['document'] for v in manifest.values() if v['document']!=first_id))
+            from curated_trial import verify_cold_fallback
+            verify_cold_fallback(did=did,manifest=manifest,api=api,js=js,auth=auth,require=require,expected_state='verified_readonly',expected_physical=22)
+            retained=manifest|upload({f'fixture-retained-{n:02d}.md':f'# Retained synthetic original {n}\n'.encode() for n in range(1,31)})
+            require(len(retained)==52,'fixture exact archived baseline')
+            parse(sorted(v['document'] for k,v in retained.items() if k not in manifest))
+            verify_cold_fallback(did=did,manifest=manifest,api=api,js=js,auth=auth,require=require,expected_state='held_readonly',expected_physical=52)
             from curated_trial import run_curated
             try:
                 run_curated(mounted=mounted,did=did,principal=principal,docs=docs,manifest=manifest,retained=retained,updates=updates,api=api,js=js,auth=auth,observe_app=observe_app,stock_before=stock_before,docker=docker,model=model,temp=temp,require=require)

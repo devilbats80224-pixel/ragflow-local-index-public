@@ -62,6 +62,29 @@ def fixture_relay(docker,owned,model,network,name,temp,sterile,netinfo):
         finally:pass # attach_existing_relay closes only this fixture's own pump
 
 
+def verify_cold_fallback(*,did,manifest,api,js,auth,require,expected_state,expected_physical):
+    """Actual original ColdReadOnly branch, with the same synthetic stock account."""
+    from internal_event_cold_runtime import ColdReadOnly
+    graph={name:{'id':row['document'],'sha256':row['digest']} for name,row in manifest.items()}
+    prefix='/api/v1/datasets/'+did
+    native,_=js('fixture original cold native list','GET',prefix+'/documents?page=1&page_size=100',auth)
+    def read_original(doc):return api('fixture original cold native original','GET',prefix+'/documents/'+doc,auth)[0]
+    cold=ColdReadOnly(dataset=did,original=graph,journal_root=None,native_rows=native['docs'],read_original=read_original)
+    receipt=cold.projection_receipt()
+    require(receipt['state']==expected_state and receipt['physical']==expected_physical and cold.current_graph()==graph,'original cold projection exact')
+    require(cold.write_guard() is False and cold.run_existing()=={'status':'readonly_no_standing_scope','native_writes':0},'original cold branch refuses writer without standing authority')
+    ids=sorted(x['id'] for x in graph.values());by_id={v['id']:v['sha256'] for v in graph.values()}
+    def call(request):
+        args=request.get('params',{}).get('arguments',{})
+        if set(args)!={'query','limit'}:return {'id':request['id'],'error':{'code':-32602}}
+        data,_=js('fixture original cold citation','POST','/api/v1/retrieval',auth,{'question':args['query'],'dataset_ids':[did],'document_ids':ids,'page_size':16,'use_kg':False,'include_knowledge_compilation':False})
+        hits=data['chunks'];require(all(x['document_id'] in by_id for x in hits),'original cold exact scope')
+        result={'indexed_current_notes':22,'results':[{'sha256':by_id[x['document_id']]} for x in hits]}
+        return {'id':request['id'],'result':{'content':[{'text':json.dumps(result)}]}}
+    require(cold.verify_current(call),'original cold two actual native read-only witnesses')
+    print('PASS: original ColdReadOnly no-authority fallback; original 22 scoped witnesses retained; state='+expected_state,flush=True)
+
+
 def run_curated(*,mounted,did,principal,docs,manifest,retained,updates,api,js,auth,observe_app,stock_before,docker,model,temp,require):
     """Execute the exact prior scheduler on actual fixture stock, one event at a time."""
     def live():return mounted.live() is True and observe_app()==stock_before
@@ -92,12 +115,18 @@ def run_curated(*,mounted,did,principal,docs,manifest,retained,updates,api,js,au
             body=base64.b64decode(body,validate=True) if which=='upload' else json.dumps(body,separators=(',',':')).encode()
         else:
             require(method=='GET' and which in ('list','original') and valid is None,'original readonly route')
-        raw,_=api('fixture exact former '+which,method,path,auth,body,mime,before_dispatch=valid.before_dispatch if write else None)
+        if write:print('Fixture original native dispatch requested: '+which,flush=True)
+        try:raw,_=api('fixture exact former '+which,method,path,auth,body,mime,before_dispatch=valid.before_dispatch if write else None)
+        except Exception as e:
+            print('Fixture original stock '+which+' failed: '+type(e).__name__,flush=True);raise
+        if write:print('Fixture original native dispatch accepted: '+which,flush=True)
         require(live(),'fixture owner remained live')
         return SimpleNamespace(returncode=0,stdout=raw)
     def probe_exec(code):
         require(code in (NAMED,TASKS) and live(),'exact original read-only NATS probe')
-        return docker('fixture exact native queue probe','exec',model,'python','-c',code)
+        try:return docker('fixture exact native queue probe','exec',model,'python','-c',code)
+        except Exception as e:
+            print('Fixture NATS probe failed: '+type(e).__name__,flush=True);raise
     def task_metadata(ids):
         require(live() and len(ids)<=32,'fixture same task scope')
         data,_=js('fixture native task metadata','GET','/api/v1/datasets/ingestion/tasks',auth,{'dataset_id':did})
@@ -149,7 +178,23 @@ def run_curated(*,mounted,did,principal,docs,manifest,retained,updates,api,js,au
         if status in ('verified_active_event','no_change'):
             print('PASS: original scheduler status '+status+'; verified events='+str(len(catalog.chain)),flush=True)
         if status=='no_change' and len(catalog.chain)==6:cancelled.set()
+        if status.startswith('hold_') or status in ('held_terminal_path_other_sources_current','embedding_scope_denied'):
+            print('Fixture original scheduler first hold: '+status,flush=True);cancelled.set()
     wiring=ExistingOwnerWiring(dataset=did,principal=principal,identity=identity,original_graph=graph,mounted=mounted,stock_run=stock_run,probe_exec=probe_exec,task_metadata=task_metadata,owner_live=live,observe_identity=lambda:identity if live() else '',source_read=source_read,source_digests=source_digests,standing_policy=policy,read_policy=read_policy,authorize_event=authorize,verify_authority=verify_authority,scope_factory=scope_factory,journal_for=lambda e:EventJournal(root,e),prior_scope_events=historical,citation_readback=citations,record_status=record_status,question=lambda e:source[e.path].decode().splitlines()[0].lstrip('# ').strip(),clock=time.time,cold_result=cold)
+    def report_failure(label,callback):
+        def checked(*args,**kwargs):
+            try:
+                out=callback(*args,**kwargs)
+                if out is False:print('Fixture original callback refused: '+label,flush=True)
+                return out
+            except Exception as e:
+                print('Fixture original callback held: '+label+' '+type(e).__name__,flush=True);raise
+        return checked
+    wiring.scheduler.observe=report_failure('native_observation',wiring.scheduler.observe)
+    wiring.executor.queue=report_failure('queue_scope',wiring.executor.queue)
+    wiring.executor.parse_readback=report_failure('parse_readback',wiring.executor.parse_readback)
+    wiring.scheduler.citations=report_failure('native_citation',wiring.scheduler.citations)
+    wiring.scheduler.archive=report_failure('native_archive',wiring.scheduler.archive)
     require(wiring.view.verify_archive(archive,require_parsed=True)==h(pack(archive)),'true parsed baseline 52 native originals')
     print('PASS: exact former ExistingOwnerWiring admitted independently verified synthetic cold archive 52.',flush=True)
     # Execute the original owner loop, not just a replacement tick loop.
