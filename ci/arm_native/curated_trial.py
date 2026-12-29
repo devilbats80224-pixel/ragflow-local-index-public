@@ -88,7 +88,7 @@ def verify_cold_fallback(*,did,manifest,api,js,auth,require,expected_state,expec
     print('PASS: original ColdReadOnly no-authority fallback; original 22 scoped witnesses retained; state='+expected_state,flush=True)
 
 
-def run_curated(*,mounted,did,principal,docs,manifest,retained,updates,api,js,auth,observe_app,stock_before,docker,model,temp,require):
+def run_curated(*,mounted,did,principal,docs,manifest,retained,updates,api,js,auth,observe_app,stock_before,docker,model,temp,require,exact_transport):
     """Execute the exact prior scheduler on actual fixture stock, one event at a time."""
     def live():return mounted.live() is True and observe_app()==stock_before
     require(live(),'synthetic owner currently live')
@@ -119,7 +119,12 @@ def run_curated(*,mounted,did,principal,docs,manifest,retained,updates,api,js,au
         else:
             require(method=='GET' and which in ('list','original') and valid is None,'original readonly route')
         if write:print('Fixture original native dispatch requested: '+which,flush=True)
-        try:raw,_=api('fixture exact former '+which,method,path,auth,body,mime,before_dispatch=valid.before_dispatch if write else None)
+        try:
+            if write:
+                # The exact old envelope expects multipart base64 and JSON dict.
+                original_body=base64.b64encode(body).decode() if which=='upload' else json.loads(body)
+                raw=exact_transport(which,path,method,original_body,mime,ids,write,valid).stdout
+            else:raw,_=api('fixture exact former '+which,method,path,auth,body,mime)
         except Exception as e:
             print('Fixture original stock '+which+' failed: '+type(e).__name__,flush=True);raise
         if write:print('Fixture original native dispatch accepted: '+which,flush=True)
@@ -223,6 +228,10 @@ def run_curated(*,mounted,did,principal,docs,manifest,retained,updates,api,js,au
     prior_journal=snapshot(root)
     require(recovery_classification(prior_journal,root,prior_catalog,prior_catalog)=='candidate_preappend_unchanged','before native append journal/catalog boundary')
     print('PASS: exact former ExistingOwnerWiring admitted independently verified synthetic cold archive 52.',flush=True)
+    # Prove the same scoped native transport's read route before its exact guarded writes.
+    one=next(iter(graph.values()));raw=exact_transport('original',prefix+'/documents/'+one['id'],'GET',None,None,(one['id'],),False,None).stdout
+    require(h(raw)==one['sha256'],'exact original scoped transport native readback')
+    print('PASS: original byte-pinned scoped transport native read; writes use original run_guarded final permit.',flush=True)
     # Execute the original owner loop, not just a replacement tick loop.
     thread=Thread(target=wiring.run_existing,args=(cancelled,lambda:live(),lambda:live()),daemon=True)
     thread.start();thread.join(800)

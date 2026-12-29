@@ -263,7 +263,9 @@ def run(*,docker,owned,by_role,network,fixture_name,temp,file,sterile,netinfo):
             verify_cold_fallback(did=did,manifest=manifest,api=api,js=js,auth=auth,require=require,expected_state='held_readonly',expected_physical=52)
             from curated_trial import run_curated
             try:
-                run_curated(mounted=mounted,did=did,principal=principal,docs=docs,manifest=manifest,retained=retained,updates=updates,api=api,js=js,auth=auth,observe_app=observe_app,stock_before=stock_before,docker=docker,model=model,temp=temp,require=require)
+                from scoped_transport_fixture import fixture_transport
+                transport=fixture_transport(docker=docker,app=app,owned=owned,network=network,fixture_name=fixture_name,netinfo=netinfo,observe_app=observe_app,expected=stock_before,auth=auth,dataset=did)
+                run_curated(mounted=mounted,did=did,principal=principal,docs=docs,manifest=manifest,retained=retained,updates=updates,api=api,js=js,auth=auth,observe_app=observe_app,stock_before=stock_before,docker=docker,model=model,temp=temp,require=require,exact_transport=transport)
             except RuntimeError as e:
                 # All messages in this adapter are fixed fixture-only labels.
                 raise FixtureHeld(str(e)) from None
