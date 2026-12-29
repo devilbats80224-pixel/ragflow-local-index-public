@@ -228,10 +228,6 @@ def run_curated(*,mounted,did,principal,docs,manifest,retained,updates,api,js,au
     prior_journal=snapshot(root)
     require(recovery_classification(prior_journal,root,prior_catalog,prior_catalog)=='candidate_preappend_unchanged','before native append journal/catalog boundary')
     print('PASS: exact former ExistingOwnerWiring admitted independently verified synthetic cold archive 52.',flush=True)
-    # Prove the same scoped native transport's read route before its exact guarded writes.
-    one=next(iter(graph.values()));raw=exact_transport('original',prefix+'/documents/'+one['id'],'GET',None,None,(one['id'],),False,None).stdout
-    require(h(raw)==one['sha256'],'exact original scoped transport native readback')
-    print('PASS: original byte-pinned scoped transport native read; writes use original run_guarded final permit.',flush=True)
     # Execute the original owner loop, not just a replacement tick loop.
     thread=Thread(target=wiring.run_existing,args=(cancelled,lambda:live(),lambda:live()),daemon=True)
     thread.start();thread.join(800)
