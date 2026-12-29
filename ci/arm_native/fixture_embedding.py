@@ -4,9 +4,9 @@ Used exclusively for the hosted isolated cohort. Vectors are synthetic and
 must not be taken as evidence of semantic quality or live model parity.
 """
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import hashlib, json, math, re
+import hashlib, json, math, re, sys
 
-NAME='fixture-embedding'
+NAME='qwen3-embedding:0.6b' # synthetic protocol name, not a real model
 
 def vector(text):
     values=[0.0]*1024
@@ -41,7 +41,12 @@ class Handler(BaseHTTPRequestHandler):
             assert self.path=='/api/embed'
             inputs=body['input'];inputs=[inputs] if isinstance(inputs,str) else inputs
             assert 0<len(inputs)<=64 and all(isinstance(x,str) and len(x)<=32768 for x in inputs)
-            self.reply({'model':NAME,'embeddings':[vector(x) for x in inputs]})
+            if '--pump' in sys.argv:
+                print(json.dumps(body,separators=(',',':')),flush=True)
+                result=json.loads(sys.stdin.readline())
+                if 'embeddings' not in result:return self.reply({'error':'fixture scope held'},403)
+                self.reply(result)
+            else:self.reply({'model':NAME,'embeddings':[vector(x) for x in inputs]})
         except (KeyError,TypeError,ValueError,AssertionError):
             self.reply({'error':'fixture syntax'},400)
 
