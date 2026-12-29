@@ -30,6 +30,19 @@ class EmptyNative(unittest.TestCase):
         self.assertFalse(arm.health_summary(json.dumps(ok).encode()+b'\n503')[0])
         self.assertFalse(arm.health_summary(b'garbage')[0])
 
+    def test_registration_enabled_only_for_explicit_isolated_fixture(self):
+        pins=json.loads((arm.HERE/'pins.json').read_text())
+        default,_=arm.build('fixture',pins,lambda n,b:'/scratch/'+n)
+        auth,mounts=arm.build('fixture',pins,lambda n,b:'/scratch/'+n,owner_fixture=True, stock_files={'entrypoint.sh':'synthetic entrypoint','service_conf.yaml.template':'synthetic template'})
+        self.assertEqual(default['services']['ragflow-cpu']['environment']['ENABLE_REGISTER'],'0')
+        self.assertEqual(auth['services']['ragflow-cpu']['environment']['ENABLE_REGISTER'],'1')
+        self.assertEqual(set(mounts['ragflow-cpu']),{('/scratch/stock-entrypoint.sh','/ragflow/entrypoint.sh'),('/scratch/service_conf.yaml.template','/ragflow/conf/service_conf.yaml.template')})
+        self.assertEqual(default['services']['ragflow-cpu']['environment']['REGISTER_ENABLED'],'0')
+        self.assertEqual(auth['services']['ragflow-cpu']['environment']['REGISTER_ENABLED'],'1')
+        self.assertEqual(auth['services']['ragflow-cpu']['environment']['MINIO_BUCKET'],'')
+        self.assertNotIn('ports',auth['services']['ragflow-cpu'])
+        self.assertTrue(auth['networks']['fixture']['internal'])
+
     def test_public_pins_and_empty_build(self):
         pins=json.loads((arm.HERE/'pins.json').read_text())
         files={}
@@ -141,6 +154,23 @@ class EmptyNative(unittest.TestCase):
         self.assertEqual(arm.bounded_owned_stage_probe([sys.executable,'-c',command],
                             ROOT,{'PATH':os.defpath}),('nginx_starting',))
         self.assertEqual(len(arm.safe_native_stages([b'Starting nginx...',b'Starting RAGFlow go server...']*200)),12)
+
+    def test_stock_nats_reserves_capacity_for_official_file_streams(self):
+        pins=json.loads((arm.HERE/'pins.json').read_text())
+        built,_=arm.build('fixture',pins,lambda n,b:'/scratch/'+n)
+        svc=built['services']['nats']
+        self.assertGreaterEqual(arm.DATA['nats'][1],8192)
+        self.assertEqual(svc['mem_limit'],128*2**20)
+        self.assertEqual(svc['tmpfs'],['/data:size=8192m,nosuid,nodev'])
+        self.assertNotIn('volumes',svc)
+
+    def test_current_exact_official_console_timestamp_and_safe_error_classification(self):
+        head=b'2026-12-29 10:28:23.829+00:00\t'
+        lines=[head+b'fatal\tapi_server_9380\tFailed to initialize database\t{"error":"PRIVATE"}',
+               head+b'error\tapi_server\tFailed to initialize configuration, private detail',
+               head+b'info\tapi_server\tnoise\t{"error":"Failed to initialize database"}',
+               b'Failed to resolve log level: private detail']
+        self.assertEqual(arm.safe_native_stages(lines),('database_init_failed','config_init_failed','log_level_config_failed'))
 
     def test_exact_named_zap_error_prefix_and_deepdoc_fatal(self):
         head=b'2026-12-20T04:21:31.166Z\t'

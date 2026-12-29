@@ -1,4 +1,5 @@
 """Opt-in native RAGFlow startup with synthetic empty backends only."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,11 +16,17 @@ import time
 HERE = Path(__file__).parent
 GIB = 1 << 30
 ROLES = {'ragflow-cpu':896, 'mysql':640, 'es01':1152, 'minio':256, 'kvrocks':256, 'nats':128}
+# Stock NATS reserves 1 GiB for each file stream at bootstrap. tmpfs size is
+# a sparse maximum, not allocation; the 128 MiB cgroup remains unchanged.
+# Eight GiB capacity admits stock reservations without persistent volumes.
 DATA = {'mysql':('/var/lib/mysql',384), 'es01':('/usr/share/elasticsearch/data',640),
-        'minio':('/data',128), 'kvrocks':('/var/lib/kvrocks',128), 'nats':('/data',64)}
+        'minio':('/data',128), 'kvrocks':('/var/lib/kvrocks',128), 'nats':('/data',8192)}
 HEALTH = {'db','redis','doc_engine','storage','message_queue','status'}
 PIN = re.compile(r'sha256:[a-f0-9]{64}\Z')
 OWNER = 'org.ragflow.synthetic-run'
+STOCK_REV = 'db1cd5929a7885a3074547791f5ecc4d2f891739'
+STOCK_FILES = {'entrypoint.sh':'c3f50b90a437f20fa1fec8b44d589de69e52eb0d72172d952ad04050a6b92864',
+               'service_conf.yaml.template':'c69c418841103a12a4e25a8e19ac5119b6043e071ec1f75581b40b44263c8cf8'}
 
 
 class Hold(RuntimeError):
@@ -132,7 +139,7 @@ def safe_native_stages(lines):
         tag=SHELL_STAGES.get(line)
         fields=line.split(b'\t',4)
         if tag is None and len(fields)>=4 and re.fullmatch(
-                rb'\d{4}-\d{2}-\d{2}T[0-9:.+-]+Z?',fields[0]):
+                rb'\d{4}-\d{2}-\d{2}[T ][0-9:.+-]+Z?',fields[0]):
             level,logger,message = fields[1:4]
             named=logger in NATIVE_LOGGERS
             # Upstream uses .Named with no zap.AddCaller; permit known caller
@@ -154,6 +161,12 @@ def safe_native_stages(lines):
             if m:
                 code=int(m[1])
                 tag=f'native_api_exit_{code}' if code in NATIVE_CODES else 'native_api_exit_unclassified'
+        if tag is None and line.startswith(b'Failed to resolve log level: '):
+            tag='log_level_config_failed'
+        if tag is None and line.startswith(b'Failed to parse arguments: '):
+            tag='arguments_config_failed'
+        if tag is None and line.startswith(b'Failed to start api server: '):
+            tag='early_local_variables_failed'
         if tag is None and line.startswith(b'Failed to start API server: '):
             tag='native_api_start_failed'
         if tag is None and re.fullmatch(rb'Failed to resolve API server port: [0-9]{1,5}',line):
@@ -193,7 +206,10 @@ def bounded_owned_stage_probe(args, cwd, env, timeout=6):
 def admit(arch, cores, docker_major, memory_mib, disk, floor):
     if arch not in {'arm64','aarch64'} or cores < 4 or docker_major < 28:
         raise Hold('host ARM64, four cores and Docker Engine 28 required')
-    if memory_mib < sum(ROLES.values()) + 1536 + sum(x[1] for x in DATA.values()):
+    # Preserve all prior scratch reserve; NATS tmpfs capacity is capped by its
+    # cgroup's independently enforced actual allocation limit (128 MiB).
+    scratch = sum((min(x[1],ROLES[role]) if role=='nats' else x[1]) for role,x in DATA.items())
+    if memory_mib < sum(ROLES.values()) + 1536 + scratch:
         raise Hold('insufficient memory for role limits, bounded scratch and reserve')
     if disk < floor * GIB:
         raise Hold('insufficient free disk on Docker filesystem')
@@ -216,12 +232,30 @@ def container_ok(row, role, name, expected_image, allowed_bind):
             or set(row['NetworkSettings']['Networks']) != {name+'_internal'}):
         return False
     mounts = [m for m in row['Mounts'] if m['Type'] != 'tmpfs']
-    return (len(mounts) == int(allowed_bind is not None)
-            and all(m['Type'] == 'bind' and not m['RW']
-                    and (m['Source'],m['Destination']) == allowed_bind for m in mounts))
+    expected = set(allowed_bind) if isinstance(allowed_bind,list) else ({allowed_bind} if allowed_bind else set())
+    return (len(mounts) == len(expected)
+            and all(m['Type'] == 'bind' and not m['RW'] for m in mounts)
+            and {(m['Source'],m['Destination']) for m in mounts} == expected)
 
 
-def build(name, pins, file):
+def official_stock_files(sterile, td):
+    result = {}
+    for name, sha in STOCK_FILES.items():
+        url = f'https://raw.githubusercontent.com/infiniflow/ragflow/{STOCK_REV}/docker/{name}'
+        try:
+            raw = subprocess.run(['curl','--fail','--silent','--show-error','--proto','=https',
+                                  '--max-redirs','0','--max-time','20',url],
+                                 env=sterile,cwd=td,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                                 check=True,timeout=25).stdout
+            if len(raw)>100000 or hashlib.sha256(raw).hexdigest()!=sha:
+                raise Hold('official stock source digest mismatch: '+name)
+            result[name]=raw.decode('utf-8')
+        except (OSError,subprocess.SubprocessError,UnicodeError):
+            raise Hold('official stock source fetch failed: '+name) from None
+    return result
+
+
+def build(name, pins, file, *, owner_fixture=False, stock_files=None):
     cred = {k:secrets.token_hex(24) for k in ('db','root','object','es','kv')}
     def env(role, vals):
         return file(role+'.env',''.join(f'{k}={v}\n' for k,v in vals.items()))
@@ -243,9 +277,14 @@ def build(name, pins, file):
     s['minio'].update(env_file=[env('minio',{'MINIO_ROOT_USER':'fixtureonly','MINIO_ROOT_PASSWORD':cred['object']})],
                      command=['server','/data'])
     kv=file('kvrocks-entrypoint.sh',(HERE/'kvrocks-entrypoint.sh').read_text())
-    cfg=file('service_conf.yaml.template',(HERE/'service_conf.yaml.template').read_text())
+    if owner_fixture and (not stock_files or set(stock_files)!=set(STOCK_FILES)):
+        raise Hold('owner fixture requires pinned complete official stock startup files')
+    cfg=file('service_conf.yaml.template',stock_files['service_conf.yaml.template'] if owner_fixture else (HERE/'service_conf.yaml.template').read_text())
     mounts={'kvrocks':(kv,'/etc/kvrocks/entrypoint.sh'),
             'ragflow-cpu':(cfg,'/ragflow/conf/service_conf.yaml.template')}
+    if owner_fixture:
+        entry=file('stock-entrypoint.sh',stock_files['entrypoint.sh'])
+        mounts['ragflow-cpu']=[(entry,'/ragflow/entrypoint.sh'), mounts['ragflow-cpu']]
     s['kvrocks'].update(env_file=[env('kv',{'REDIS_PASSWORD':cred['kv']})],user='0:0',
                        entrypoint=['/bin/sh','/etc/kvrocks/entrypoint.sh'],
                        healthcheck={'test':['CMD-SHELL',
@@ -259,10 +298,11 @@ def build(name, pins, file):
           environment={'DB_TYPE':'mysql','DOC_ENGINE':'elasticsearch','STORAGE_IMPL':'MINIO',
               'ES_HOST':'es01','ES_USER':'elastic','MYSQL_HOST':'mysql','MYSQL_USER':'fixture',
               'MYSQL_DBNAME':'ragflow','MINIO_HOST':'minio','MINIO_USER':'fixtureonly',
-              'MINIO_BUCKET':'ragflow','KVROCKS_HOST':'kvrocks','NATS_HOST':'nats',
-              'NATS_PORT':'4222','KVROCKS_PORT':'6379','REGISTER_ENABLED':'0'})
-    for role,(src,dst) in mounts.items():
-        s[role]['volumes']=[f'{src}:{dst}:ro']
+              'MINIO_BUCKET':'' if owner_fixture else 'ragflow','KVROCKS_HOST':'kvrocks','NATS_HOST':'nats',
+              'NATS_PORT':'4222','KVROCKS_PORT':'6379','REGISTER_ENABLED':'1' if owner_fixture else '0',
+              'ENABLE_REGISTER':'1' if owner_fixture else '0'})
+    for role,bindings in mounts.items():
+        s[role]['volumes']=[f'{src}:{dst}:ro' for src,dst in (bindings if isinstance(bindings,list) else [bindings])]
     return {'name':name,'services':s,
        'networks':{'fixture':{'name':name+'_internal','driver':'bridge','internal':True,
               'enable_ipv6':False,'labels':{OWNER:name},
@@ -270,9 +310,11 @@ def build(name, pins, file):
 
 
 def main():
+    owner_fixture=os.getenv('RAGFLOW_TEST_NATIVE_OWNER')=='1'
+    expected_event='pull_request' if owner_fixture else 'workflow_dispatch'
     if not (os.getenv('GITHUB_ACTIONS')=='true' and os.getenv('RUNNER_ENVIRONMENT')=='github-hosted'
             and os.getenv('RUNNER_OS')=='Linux' and os.getenv('RUNNER_ARCH')=='ARM64'
-            and os.getenv('GITHUB_EVENT_NAME')=='workflow_dispatch'):
+            and os.getenv('GITHUB_EVENT_NAME')==expected_event):
         raise Hold('explicit GitHub-hosted Linux ARM64 synthetic dispatch required')
     event=json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())
     if event['repository']['private'] is not False:
@@ -290,11 +332,11 @@ def main():
         config=td/'docker-cli'
         config.mkdir(mode=0o700)
         sterile={'HOME':str(td),'DOCKER_CONFIG':str(config),'PATH':'/usr/local/bin:/usr/bin:/bin'}
-        def docker(stage, *args, limit=25):
+        def docker(stage, *args, limit=25, stdin=None):
             try:
                 return subprocess.run(['docker','--host','unix:///var/run/docker.sock',*args],
                      cwd=td,env=sterile,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
-                     timeout=limit,check=True).stdout
+                     timeout=limit,check=True,input=stdin).stdout
             except (subprocess.SubprocessError,OSError):
                 raise Hold(f'{stage}: Docker operation failed or timed out') from None
         docker_version=int(docker('host tooling','version','-f','{{.Server.Version}}').split(b'.')[0])
@@ -321,7 +363,10 @@ def main():
         print('Public pins verified and ARM64 resources admitted.',flush=True)
         name='ragflow-arm-empty-'+secrets.token_hex(12)
         network=name+'_internal'
-        spec,mounts=build(name,pins,file)
+        stock_files=official_stock_files(sterile,td) if owner_fixture else None
+        spec,mounts=build(name,pins,file,owner_fixture=owner_fixture,stock_files=stock_files)
+        if owner_fixture:
+            os.chmod(td/'stock-entrypoint.sh',0o700)
         cf=file('compose.json',json.dumps(spec))
         ef=file('compose-empty.env','')
         cli=('compose','--project-directory',str(td),'--env-file',ef,'-f',cf,'-p',name)
@@ -437,6 +482,15 @@ def main():
                     if terminal:
                         observations='; '.join(f'{r}={o}' for r,o in sorted(observed.items()))
                         raise Hold('first terminal native role(s): '+','.join(sorted(terminal))+'; '+observations+'; native stages: '+stage_summary())
+                    # Permanent stock configuration/model failures cannot become healthy
+                    # by waiting for dependencies. Only fixed repeated labels are terminal.
+                    if owner_fixture:
+                        tags=stage_summary().split(',')
+                        permanent={'deepdoc_not_serving','deepdoc_concurrency_failed','deepdoc_cpu_cores_failed',
+                                   'deepdoc_config_failed','log_level_config_failed','arguments_config_failed'}
+                        confirmed=next((tag for tag in tags if tag in permanent and tags.count(tag)>=2),None)
+                        if confirmed:
+                            raise Hold('repeat permanent stock startup failure: '+confirmed+'; native stages: '+','.join(tags))
                     next_role_check=time.monotonic()+12
                 ok,summary=health_probe(80)
                 if ok:
@@ -450,6 +504,15 @@ def main():
                 raise Hold('native healthz: expected all five OK within 240 seconds; '
                            'nginx localhost:80: '+summary+'; native localhost:9380: '
                            +backend_summary+'; native roles: '+report_states()+'; native stages: '+stage_summary())
+            if owner_fixture:
+                from owner_trial import run,FixtureHeld
+                try:
+                    run(docker=docker,owned=owned,by_role=by_role,network=network,
+                        fixture_name=name,temp=td,file=file,sterile=sterile,netinfo=netinfo)
+                except FixtureHeld as e:
+                    raise Hold(str(e)) from None
+                except Exception:
+                    raise Hold('synthetic official owner stage held: bounded private response or verification error') from None
         finally:
             actual=members()
             if not all(owned(i) for i in actual) or (network in nets() and netinfo()['Labels'].get(OWNER)!=name):
