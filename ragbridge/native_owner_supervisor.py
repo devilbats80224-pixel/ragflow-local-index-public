@@ -44,17 +44,30 @@ def private_directory(path):
     return p
 
 
+def directory_identity(path):
+    s=private_directory(path).stat()
+    return (s.st_dev,s.st_ino,s.st_uid,stat.S_IMODE(s.st_mode))
+
+
+def credential_identity(path):
+    p=Path(path);private_directory(p.parent);s=p.lstat()
+    need(stat.S_ISREG(s.st_mode) and s.st_uid==os.getuid() and not s.st_mode&0o077 and 1<=s.st_size<=256)
+    return (s.st_dev,s.st_ino,s.st_uid,stat.S_IMODE(s.st_mode),s.st_size,s.st_mtime_ns)
+
+
 @contextmanager
-def same_label_lease(directory,label):
+def same_label_lease(directory,label,expected_directory=None):
     """One lock for the same label; no process stop or stale lock adoption."""
     need(type(label) is str and LABEL.fullmatch(label))
+    identity=directory_identity(directory)
+    need(expected_directory is None or identity==expected_directory)
     p=private_directory(directory)/(hashlib.sha256(label.encode()).hexdigest()+'.owner')
     fd=os.open(p,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
     active=False
     def current():
         try:
             a=os.fstat(fd);b=p.lstat()
-            return (active and stat.S_ISREG(b.st_mode) and
+            return (active and directory_identity(directory)==identity and stat.S_ISREG(b.st_mode) and
                     (a.st_dev,a.st_ino)==(b.st_dev,b.st_ino) and
                     a.st_uid==os.getuid() and not a.st_mode&0o077)
         except OSError:return False
@@ -69,23 +82,24 @@ def same_label_lease(directory,label):
 
 
 @contextmanager
-def _protected_credential(path,approved):
+def _protected_credential(path,approved,expected=None):
     """Owner-internal closure; never expose a credential as a review result."""
     need(callable(approved) and approved() is True)
-    p=Path(path);private_directory(p.parent)
+    p=Path(path);identity=credential_identity(p)
+    need(expected is None or identity==expected)
     try:fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
     except OSError:raise OwnerHold('protected owner credential held') from None
     buffer=bytearray()
     active=True
     try:
         s=os.fstat(fd)
-        need(stat.S_ISREG(s.st_mode) and s.st_uid==os.getuid() and not s.st_mode&0o077 and 1<=s.st_size<=256)
+        need(stat.S_ISREG(s.st_mode) and (s.st_dev,s.st_ino,s.st_uid,stat.S_IMODE(s.st_mode),s.st_size,s.st_mtime_ns)==identity)
         buffer.extend(os.read(fd,257))
         t=p.lstat()
         need(len(buffer)==s.st_size and (s.st_dev,s.st_ino)==(t.st_dev,t.st_ino)
              and (s.st_size,s.st_mtime_ns)==(t.st_size,t.st_mtime_ns) and approved() is True)
         def read():
-            need(active and approved() is True)
+            need(active and approved() is True and credential_identity(p)==identity)
             q=p.lstat()
             need((s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns)==(q.st_dev,q.st_ino,q.st_size,q.st_mtime_ns))
             token=bytes(buffer).decode('ascii').strip();need(TOKEN.fullmatch(token))
@@ -148,7 +162,7 @@ class ReadOnlyOwnerSession:
 
 
 @contextmanager
-def cold_owner_readonly(*,directory,label,credential_path,expected_stock,principal,
+def cold_owner_readonly(*,directory,directory_pin,label,credential_path,credential_pin,expected_stock,principal,
                        active,retained,approve,current,stock_factory):
     """Actual owner-process auth and exact originals, not an activation grant.
 
@@ -167,12 +181,16 @@ def cold_owner_readonly(*,directory,label,credential_path,expected_stock,princip
         need(len(a)==22 and all(a[k]==b[k] for k in a.keys()&b.keys()))
         binding={'label':label,'principal':deepcopy(principal),'stock':expected_stock,
                  'manifest':hashlib.sha256(json.dumps({'active':active,'retained':retained},sort_keys=True).encode()).hexdigest(),
-                 'scope':'existing_read_only','write_enabled':False}
+                 'scope':'existing_read_only','write_enabled':False,
+                 'directory_pin':directory_pin,'credential_pin':credential_pin}
         need(all(callable(x) for x in (approve,current,stock_factory)))
-        with same_label_lease(directory,label) as lease:
+        # Pins are from this independently approved maintenance attempt, not
+        # permanent timestamps that prevent a later normal revalidation.
+        need(directory_identity(directory)==directory_pin and credential_identity(credential_path)==credential_pin)
+        with same_label_lease(directory,label,directory_pin) as lease:
             def live():return lease() and approve(deepcopy(binding)) is True and current(deepcopy(binding)) is True
             need(live())
-            with _protected_credential(credential_path,live) as read:
+            with _protected_credential(credential_path,live,credential_pin) as read:
                 stock=stock_factory(live)
                 need(isinstance(stock,StockOwnerAccess) and stock.dataset==principal['dataset'] and stock.instance==principal['runtime'])
                 need(live() and stock.authenticate(read(),expected_stock)==principal and live())

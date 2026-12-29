@@ -31,7 +31,7 @@ RNLJpL8w4D44sfth5RvZ3q9t+6RTArpEtc5sh5ChzvqPOzKGMXW83C95TxmXqpbK
 '''
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT))
-from ragbridge.native_owner_supervisor import cold_owner_readonly,OwnerHold
+from ragbridge.native_owner_supervisor import cold_owner_readonly,OwnerHold,directory_identity,credential_identity
 from ragbridge.owner_stock_readback import StockOwnerAccess
 from ragbridge.generation import Hold as ProjectionHold
 
@@ -153,12 +153,14 @@ def run(*,docker,owned,by_role,network,fixture_name,temp,file,sterile,netinfo):
             owner_live=live,observe_app=observe_app,prior={'dataset_id':prior['id'],'dataset_name':prior['name']},
             verify_host=lambda candidate:tuple(candidate)==tuple(prefix))
     label='fixture.native.readonly'
+    dir_pin=directory_identity(temp);cred_pin=credential_identity(secret_path)
     def approve(binding):
         # Test-only approval: actual production approval is intentionally absent.
-        return binding['label']==label and binding['scope']=='existing_read_only' and binding['write_enabled'] is False
+        return (binding['label']==label and binding['scope']=='existing_read_only' and binding['write_enabled'] is False
+                and binding['directory_pin']==dir_pin and binding['credential_pin']==cred_pin)
     def current(binding):
         return observe_app()==stock_before
-    kwargs={'directory':str(temp),'label':label,'credential_path':secret_path,'expected_stock':stock_sha,
+    kwargs={'directory':str(temp),'directory_pin':dir_pin,'label':label,'credential_path':secret_path,'credential_pin':cred_pin,'expected_stock':stock_sha,
             'principal':principal,'active':manifest,'retained':manifest,'approve':approve,'current':current,'stock_factory':stock_factory}
     try:
         # Wrong expected identity cannot start a review using a real stock key.

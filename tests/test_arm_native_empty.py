@@ -33,7 +33,10 @@ class EmptyNative(unittest.TestCase):
     def test_registration_enabled_only_for_explicit_isolated_fixture(self):
         pins=json.loads((arm.HERE/'pins.json').read_text())
         default,_=arm.build('fixture',pins,lambda n,b:'/scratch/'+n)
-        auth,_=arm.build('fixture',pins,lambda n,b:'/scratch/'+n,owner_fixture=True)
+        auth,mounts=arm.build('fixture',pins,lambda n,b:'/scratch/'+n,owner_fixture=True, stock_files={'entrypoint.sh':'synthetic entrypoint','service_conf.yaml.template':'synthetic template'})
+        self.assertEqual(default['services']['ragflow-cpu']['environment']['ENABLE_REGISTER'],'0')
+        self.assertEqual(auth['services']['ragflow-cpu']['environment']['ENABLE_REGISTER'],'1')
+        self.assertEqual(set(mounts['ragflow-cpu']),{('/scratch/stock-entrypoint.sh','/ragflow/entrypoint.sh'),('/scratch/service_conf.yaml.template','/ragflow/conf/service_conf.yaml.template')})
         self.assertEqual(default['services']['ragflow-cpu']['environment']['REGISTER_ENABLED'],'0')
         self.assertEqual(auth['services']['ragflow-cpu']['environment']['REGISTER_ENABLED'],'1')
         self.assertNotIn('ports',auth['services']['ragflow-cpu'])

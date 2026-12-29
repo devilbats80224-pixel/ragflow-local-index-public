@@ -1,7 +1,7 @@
 """Local synthetic ownership/file contract; the separate native job uses stock."""
 import hashlib, os, tempfile, unittest
 from pathlib import Path
-from ragbridge.native_owner_supervisor import OwnerHold, _protected_credential as protected_credential, same_label_lease
+from ragbridge.native_owner_supervisor import OwnerHold, _protected_credential as protected_credential, same_label_lease, directory_identity, credential_identity
 
 class OwnerSupervisorTests(unittest.TestCase):
     def test_exclusive_lease_and_release(self):
@@ -28,6 +28,21 @@ class OwnerSupervisorTests(unittest.TestCase):
             with protected_credential(p,lambda:True) as read:
                 self.assertEqual(hashlib.sha256(read().encode()).digest(),hashlib.sha256(p.read_bytes()).digest())
             with self.assertRaises(OwnerHold):read()
+
+    def test_current_attempt_pins_refuse_replaced_credential_or_other_directory(self):
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as other:
+            root=Path(root).resolve();other=Path(other).resolve()
+            pin=directory_identity(root)
+            with self.assertRaises(OwnerHold):
+                with same_label_lease(str(other),'fixture.reader',pin):pass
+            p=root/'fixture';p.write_bytes(b'ragflow-FIXTUREONLY123456');p.chmod(0o600)
+            keypin=credential_identity(p)
+            q=root/'replacement';q.write_bytes(b'ragflow-FIXTUREONLY123456');q.chmod(0o600);q.replace(p)
+            with self.assertRaises(OwnerHold):
+                with protected_credential(p,lambda:True,keypin):pass
+            # A separately approved future attempt can supply the new current pin.
+            with protected_credential(p,lambda:True,credential_identity(p)) as read:
+                self.assertTrue(read().startswith('ragflow-'))
 
     def test_denied_authorization_never_enters_provider(self):
         with tempfile.TemporaryDirectory() as root:

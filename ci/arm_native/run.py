@@ -1,4 +1,5 @@
 """Opt-in native RAGFlow startup with synthetic empty backends only."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,9 @@ DATA = {'mysql':('/var/lib/mysql',384), 'es01':('/usr/share/elasticsearch/data',
 HEALTH = {'db','redis','doc_engine','storage','message_queue','status'}
 PIN = re.compile(r'sha256:[a-f0-9]{64}\Z')
 OWNER = 'org.ragflow.synthetic-run'
+STOCK_REV = 'db1cd5929a7885a3074547791f5ecc4d2f891739'
+STOCK_FILES = {'entrypoint.sh':'c3f50b90a437f20fa1fec8b44d589de69e52eb0d72172d952ad04050a6b92864',
+               'service_conf.yaml.template':'c69c418841103a12a4e25a8e19ac5119b6043e071ec1f75581b40b44263c8cf8'}
 
 
 class Hold(RuntimeError):
@@ -216,12 +220,30 @@ def container_ok(row, role, name, expected_image, allowed_bind):
             or set(row['NetworkSettings']['Networks']) != {name+'_internal'}):
         return False
     mounts = [m for m in row['Mounts'] if m['Type'] != 'tmpfs']
-    return (len(mounts) == int(allowed_bind is not None)
-            and all(m['Type'] == 'bind' and not m['RW']
-                    and (m['Source'],m['Destination']) == allowed_bind for m in mounts))
+    expected = set(allowed_bind) if isinstance(allowed_bind,list) else ({allowed_bind} if allowed_bind else set())
+    return (len(mounts) == len(expected)
+            and all(m['Type'] == 'bind' and not m['RW'] for m in mounts)
+            and {(m['Source'],m['Destination']) for m in mounts} == expected)
 
 
-def build(name, pins, file, *, owner_fixture=False):
+def official_stock_files(sterile, td):
+    result = {}
+    for name, sha in STOCK_FILES.items():
+        url = f'https://raw.githubusercontent.com/infiniflow/ragflow/{STOCK_REV}/docker/{name}'
+        try:
+            raw = subprocess.run(['curl','--fail','--silent','--show-error','--proto','=https',
+                                  '--max-redirs','0','--max-time','20',url],
+                                 env=sterile,cwd=td,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                                 check=True,timeout=25).stdout
+            if len(raw)>100000 or hashlib.sha256(raw).hexdigest()!=sha:
+                raise Hold('official stock source digest mismatch: '+name)
+            result[name]=raw.decode('utf-8')
+        except (OSError,subprocess.SubprocessError,UnicodeError):
+            raise Hold('official stock source fetch failed: '+name) from None
+    return result
+
+
+def build(name, pins, file, *, owner_fixture=False, stock_files=None):
     cred = {k:secrets.token_hex(24) for k in ('db','root','object','es','kv')}
     def env(role, vals):
         return file(role+'.env',''.join(f'{k}={v}\n' for k,v in vals.items()))
@@ -243,9 +265,14 @@ def build(name, pins, file, *, owner_fixture=False):
     s['minio'].update(env_file=[env('minio',{'MINIO_ROOT_USER':'fixtureonly','MINIO_ROOT_PASSWORD':cred['object']})],
                      command=['server','/data'])
     kv=file('kvrocks-entrypoint.sh',(HERE/'kvrocks-entrypoint.sh').read_text())
-    cfg=file('service_conf.yaml.template',(HERE/'service_conf.yaml.template').read_text())
+    if owner_fixture and (not stock_files or set(stock_files)!=set(STOCK_FILES)):
+        raise Hold('owner fixture requires pinned complete official stock startup files')
+    cfg=file('service_conf.yaml.template',stock_files['service_conf.yaml.template'] if owner_fixture else (HERE/'service_conf.yaml.template').read_text())
     mounts={'kvrocks':(kv,'/etc/kvrocks/entrypoint.sh'),
             'ragflow-cpu':(cfg,'/ragflow/conf/service_conf.yaml.template')}
+    if owner_fixture:
+        entry=file('stock-entrypoint.sh',stock_files['entrypoint.sh'])
+        mounts['ragflow-cpu']=[(entry,'/ragflow/entrypoint.sh'), mounts['ragflow-cpu']]
     s['kvrocks'].update(env_file=[env('kv',{'REDIS_PASSWORD':cred['kv']})],user='0:0',
                        entrypoint=['/bin/sh','/etc/kvrocks/entrypoint.sh'],
                        healthcheck={'test':['CMD-SHELL',
@@ -260,9 +287,10 @@ def build(name, pins, file, *, owner_fixture=False):
               'ES_HOST':'es01','ES_USER':'elastic','MYSQL_HOST':'mysql','MYSQL_USER':'fixture',
               'MYSQL_DBNAME':'ragflow','MINIO_HOST':'minio','MINIO_USER':'fixtureonly',
               'MINIO_BUCKET':'ragflow','KVROCKS_HOST':'kvrocks','NATS_HOST':'nats',
-              'NATS_PORT':'4222','KVROCKS_PORT':'6379','REGISTER_ENABLED':'1' if owner_fixture else '0'})
-    for role,(src,dst) in mounts.items():
-        s[role]['volumes']=[f'{src}:{dst}:ro']
+              'NATS_PORT':'4222','KVROCKS_PORT':'6379','REGISTER_ENABLED':'1' if owner_fixture else '0',
+              'ENABLE_REGISTER':'1' if owner_fixture else '0'})
+    for role,bindings in mounts.items():
+        s[role]['volumes']=[f'{src}:{dst}:ro' for src,dst in (bindings if isinstance(bindings,list) else [bindings])]
     return {'name':name,'services':s,
        'networks':{'fixture':{'name':name+'_internal','driver':'bridge','internal':True,
               'enable_ipv6':False,'labels':{OWNER:name},
@@ -323,7 +351,10 @@ def main():
         print('Public pins verified and ARM64 resources admitted.',flush=True)
         name='ragflow-arm-empty-'+secrets.token_hex(12)
         network=name+'_internal'
-        spec,mounts=build(name,pins,file,owner_fixture=owner_fixture)
+        stock_files=official_stock_files(sterile,td) if owner_fixture else None
+        spec,mounts=build(name,pins,file,owner_fixture=owner_fixture,stock_files=stock_files)
+        if owner_fixture:
+            os.chmod(td/'stock-entrypoint.sh',0o700)
         cf=file('compose.json',json.dumps(spec))
         ef=file('compose-empty.env','')
         cli=('compose','--project-directory',str(td),'--env-file',ef,'-f',cf,'-p',name)
