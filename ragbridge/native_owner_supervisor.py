@@ -50,9 +50,14 @@ def directory_identity(path):
 
 
 def credential_identity(path):
-    p=Path(path);private_directory(p.parent);s=p.lstat()
+    p=Path(path);parent=p.parent
+    need(p.is_absolute() and parent.resolve()==parent)
+    d=parent.lstat();s=p.lstat()
+    # The original owner-private file may live in an existing readable 0755
+    # project directory, but no other user may modify that directory or file.
+    need(stat.S_ISDIR(d.st_mode) and d.st_uid==os.getuid() and not d.st_mode&0o022)
     need(stat.S_ISREG(s.st_mode) and s.st_uid==os.getuid() and not s.st_mode&0o077 and 1<=s.st_size<=256)
-    return (s.st_dev,s.st_ino,s.st_uid,stat.S_IMODE(s.st_mode),s.st_size,s.st_mtime_ns)
+    return (d.st_dev,d.st_ino,d.st_uid,stat.S_IMODE(d.st_mode),s.st_dev,s.st_ino,s.st_uid,stat.S_IMODE(s.st_mode),s.st_size,s.st_mtime_ns)
 
 
 @contextmanager
@@ -93,7 +98,7 @@ def _protected_credential(path,approved,expected=None):
     active=True
     try:
         s=os.fstat(fd)
-        need(stat.S_ISREG(s.st_mode) and (s.st_dev,s.st_ino,s.st_uid,stat.S_IMODE(s.st_mode),s.st_size,s.st_mtime_ns)==identity)
+        need(stat.S_ISREG(s.st_mode) and (s.st_dev,s.st_ino,s.st_uid,stat.S_IMODE(s.st_mode),s.st_size,s.st_mtime_ns)==identity[4:])
         buffer.extend(os.read(fd,257))
         t=p.lstat()
         need(len(buffer)==s.st_size and (s.st_dev,s.st_ino)==(t.st_dev,t.st_ino)

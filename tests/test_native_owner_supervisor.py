@@ -30,6 +30,16 @@ class OwnerSupervisorTests(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(read().encode()).digest(),hashlib.sha256(p.read_bytes()).digest())
             with self.assertRaises(OwnerHold):read()
 
+    def test_original_credential_parent_may_be_readable_but_not_writable(self):
+        with tempfile.TemporaryDirectory() as root:
+            parent=Path(root).resolve();parent.chmod(0o755)
+            p=parent/'fixture';p.write_bytes(b'ragflow-FIXTUREONLY123456');p.chmod(0o600)
+            keypin=credential_identity(p)
+            with protected_credential(p,lambda:True,keypin) as read:self.assertTrue(read().startswith('ragflow-'))
+            parent.chmod(0o777)
+            with self.assertRaises(OwnerHold):credential_identity(p)
+            parent.chmod(0o755)
+
     def test_current_attempt_pins_refuse_replaced_credential_or_other_directory(self):
         with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as other:
             root=Path(root).resolve();other=Path(other).resolve()
