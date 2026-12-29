@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 from threading import Event as ThreadEvent,Lock,Thread
 from types import SimpleNamespace
 
@@ -178,9 +179,9 @@ def run_curated(*,mounted,did,principal,docs,manifest,retained,updates,api,js,au
         if status in ('verified_active_event','no_change'):
             print('PASS: original scheduler status '+status+'; verified events='+str(len(catalog.chain)),flush=True)
         if status=='no_change' and len(catalog.chain)==6:cancelled.set()
-        if status.startswith('hold_') or status in ('held_terminal_path_other_sources_current','embedding_scope_denied'):
-            print('Fixture original scheduler first hold: '+status,flush=True);cancelled.set()
-    wiring=ExistingOwnerWiring(dataset=did,principal=principal,identity=identity,original_graph=graph,mounted=mounted,stock_run=stock_run,probe_exec=probe_exec,task_metadata=task_metadata,owner_live=live,observe_identity=lambda:identity if live() else '',source_read=source_read,source_digests=source_digests,standing_policy=policy,read_policy=read_policy,authorize_event=authorize,verify_authority=verify_authority,scope_factory=scope_factory,journal_for=lambda e:EventJournal(root,e),prior_scope_events=historical,citation_readback=citations,record_status=record_status,question=lambda e:source[e.path].decode().splitlines()[0].lstrip('# ').strip(),clock=time.time,cold_result=cold)
+        if status.startswith(('hold_','not_sent_')) or status in ('held_terminal_path_other_sources_current','embedding_scope_denied'):
+            print('Fixture original scheduler first hold: '+status+' '+str(x.get('error_type','')),flush=True);cancelled.set()
+    wiring=ExistingOwnerWiring(dataset=did,principal=principal,identity=identity,original_graph=graph,mounted=mounted,stock_run=stock_run,probe_exec=probe_exec,task_metadata=task_metadata,owner_live=live,observe_identity=lambda:identity if live() else '',source_read=source_read,source_digests=source_digests,standing_policy=policy,read_policy=read_policy,authorize_event=authorize,verify_authority=verify_authority,scope_factory=scope_factory,journal_for=lambda e:EventJournal(root,e),prior_scope_events=historical,citation_readback=citations,record_status=record_status,question=lambda e:source[e.path].decode().splitlines()[0].lstrip('# ').strip(),clock=lambda:int(time.time()),cold_result=cold)
     def report_failure(label,callback):
         def checked(*args,**kwargs):
             try:
@@ -188,8 +189,11 @@ def run_curated(*,mounted,did,principal,docs,manifest,retained,updates,api,js,au
                 if out is False:print('Fixture original callback refused: '+label,flush=True)
                 return out
             except Exception as e:
-                print('Fixture original callback held: '+label+' '+type(e).__name__,flush=True);raise
+                frames=traceback.extract_tb(e.__traceback__)
+                location=next((f'{Path(f.filename).name}:{f.name}:{f.lineno}' for f in reversed(frames) if Path(f.filename).name.startswith('internal_event_') or Path(f.filename).parent.name=='ragbridge' or Path(f.filename).name=='curated_trial.py'),'outside reviewed fixture modules')
+                print('Fixture original callback held: '+label+' '+type(e).__name__+' '+location,flush=True);raise
         return checked
+    wiring.scheduler.step=report_failure('event_step',wiring.scheduler.step)
     wiring.scheduler.observe=report_failure('native_observation',wiring.scheduler.observe)
     wiring.executor.queue=report_failure('queue_scope',wiring.executor.queue)
     wiring.executor.parse_readback=report_failure('parse_readback',wiring.executor.parse_readback)
