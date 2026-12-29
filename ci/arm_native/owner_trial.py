@@ -103,17 +103,23 @@ def run(*,docker,owned,by_role,network,fixture_name,temp,file,sterile,netinfo):
     # Existing pinned Python relay test image, but only a synthetic test model
     # and exclusively the isolated private network. Never use the host's model.
     image='python@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64'
-    docker('public fixture embedding image','pull','--platform','linux/arm64',image,limit=120)
+    def model_docker(stage,*args,**kwargs):
+        try:return docker(stage,*args,**kwargs)
+        except Exception:raise FixtureHeld(stage+' failed') from None
+    model_docker('public fixture embedding image','pull','--platform','linux/arm64',image,limit=120)
+    print('PASS: public fixture embedding image pulled.',flush=True)
     program=(Path(__file__).parent/'fixture_embedding.py').read_text()
-    model=docker('create private fixture embedding','create','--name',fixture_name+'-embed',
+    model=model_docker('create private fixture embedding','create','--name',fixture_name+'-embed',
                  '--network',network,'--network-alias','fixture-embed','--label','com.docker.compose.project='+fixture_name,
                  '--label','org.ragflow.synthetic-run='+fixture_name,
                  '--log-driver','none','--memory','64m','--pids-limit','32','--security-opt','no-new-privileges:true',
                  image,'python','-u','-c',program).decode().strip()
     require(owned(model),'fixture embedding labeled scope')
-    docker('start private fixture embedding','start',model)
-    row=json.loads(docker('verify fixture embedding confinement','inspect','-f',
+    print('PASS: private fixture embedding container exact ownership.',flush=True)
+    model_docker('start private fixture embedding','start',model)
+    row=json.loads(model_docker('verify fixture embedding confinement','inspect','-f',
           '{"ports":{{json .HostConfig.PortBindings}},"mounts":{{json .Mounts}},"networks":{{json .NetworkSettings.Networks}}}',model))
+    print('PASS: private fixture embedding started and inspected.',flush=True)
     require(not row['ports'] and not row['mounts'] and set(row['networks'])=={network} and netinfo()['Internal'] is True,'fixture embedding containment')
     js('fixture Ollama provider','PUT','/api/v1/providers',login,{'provider_name':'Ollama'})
     js('fixture Ollama instance','POST','/api/v1/providers/Ollama/instances',login,
