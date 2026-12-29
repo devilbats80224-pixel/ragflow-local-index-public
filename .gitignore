@@ -79,3 +79,6 @@
 !/ci/curated_original/internal_event_cold_runtime.py
 
 !/ci/arm_native/curated_trial.py
+
+!/ragbridge/active_handoff_boundary.py
+!/tests/test_active_handoff_boundary.py
