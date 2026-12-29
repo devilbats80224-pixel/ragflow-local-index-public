@@ -26,3 +26,14 @@ class ExactRuntime(unittest.TestCase):
     w.stage(bundle,'worker_entered');w.stage(bundle,'original_python_verified');w.stage(bundle,'original_python_verified',held=True)
     with self.assertRaises(ValueError):w.stage(bundle,'PRIVATE_SECRET_MUST_NOT_BE_LOGGED')
    rows=[json.loads(x) for x in (bundle/'boot-stage.jsonl').read_text().splitlines()];self.assertEqual([x['phase'] for x in rows],['worker_entered','original_python_verified','original_python_verified']);self.assertTrue(rows[-1]['held']);self.assertTrue(all(set(x)=={'phase','held','time'} for x in rows))
+ def test_every_real_package_module_passes_worker_pin(self):
+  import hashlib
+  package=p.parents[1]/'ragbridge'
+  with tempfile.TemporaryDirectory() as td:
+   dest=Path(td).resolve()/'ragbridge';dest.mkdir()
+   for source in sorted(package.glob('*.py')):
+    raw=source.read_bytes();target=dest/source.name;target.write_bytes(raw);target.chmod(0o600)
+    with self.subTest(module=source.name):
+     self.assertEqual(w.pinned(target,hashlib.sha256(raw).hexdigest()),raw)
+   empty=dest/'unexpected-empty.py';empty.touch(mode=0o600)
+   with self.assertRaises(ValueError):w.pinned(empty,hashlib.sha256(b'').hexdigest())
