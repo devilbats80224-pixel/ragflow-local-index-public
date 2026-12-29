@@ -25,3 +25,35 @@ class ActiveHandoff(unittest.TestCase):
     def test_install_failure_never_blind_retries_or_claims_success(self):
         self.assertEqual(self.run_fixture(install=False),['verify_live','graceful_exact_worker','verify_inactive','exact_old_installer'])
         self.assertEqual(self.run_fixture(ready=False),['verify_live','graceful_exact_worker','verify_inactive','exact_old_installer','verify_new_readonly'])
+    def test_actual_synthetic_child_socket_graceful_handoff(self):
+        import os,signal,socket,subprocess,sys,tempfile,time
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();path=root/'fixture.sock';children=[]
+            code='''import os,signal,socket,sys,fcntl
+from pathlib import Path
+root=Path(sys.argv[1]);lock=open(root/'fixture.owner','a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+path=root/'fixture.sock';s=socket.socket(socket.AF_UNIX);s.bind(str(path));s.listen(1)
+def stop(*_):
+ s.close();path.unlink();sys.exit(0)
+signal.signal(signal.SIGTERM,stop)
+print('ready',flush=True)
+while True: signal.pause()
+'''
+            def start():
+                child=subprocess.Popen([sys.executable,'-B','-c',code,str(root)],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True);children.append(child)
+                import select
+                self.assertTrue(select.select([child.stdout],[],[],10)[0]);self.assertEqual(child.stdout.readline().strip(),'ready');return child
+            old=start();state={'next':None};original_inode=path.lstat().st_ino
+            def preflight():return old.pid if old.poll() is None and path.exists() else None
+            def stop(pid):self.assertEqual(pid,old.pid);old.send_signal(signal.SIGTERM)
+            def inactive(pid,deadline):return old.wait(timeout=10)==0 and not path.exists() and time.monotonic()<deadline
+            def activate(deadline):state['next']=start();return time.monotonic()<deadline
+            def ready():return state['next'].pid!=old.pid and state['next'].poll() is None and path.exists()
+            try:
+                self.assertTrue(m.controlled_handoff(preflight,stop,inactive,activate,ready))
+                self.assertEqual(old.poll(),0);self.assertIsNotNone(state['next']);self.assertNotEqual(old.pid,state['next'].pid)
+            finally:
+                for child in children:
+                    if child.poll() is None:child.send_signal(signal.SIGTERM);child.wait(timeout=10)
+                    if child.stdout is not None:child.stdout.close()
+                self.assertFalse(path.exists())
