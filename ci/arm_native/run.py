@@ -221,7 +221,7 @@ def container_ok(row, role, name, expected_image, allowed_bind):
                     and (m['Source'],m['Destination']) == allowed_bind for m in mounts))
 
 
-def build(name, pins, file):
+def build(name, pins, file, *, owner_fixture=False):
     cred = {k:secrets.token_hex(24) for k in ('db','root','object','es','kv')}
     def env(role, vals):
         return file(role+'.env',''.join(f'{k}={v}\n' for k,v in vals.items()))
@@ -260,7 +260,7 @@ def build(name, pins, file):
               'ES_HOST':'es01','ES_USER':'elastic','MYSQL_HOST':'mysql','MYSQL_USER':'fixture',
               'MYSQL_DBNAME':'ragflow','MINIO_HOST':'minio','MINIO_USER':'fixtureonly',
               'MINIO_BUCKET':'ragflow','KVROCKS_HOST':'kvrocks','NATS_HOST':'nats',
-              'NATS_PORT':'4222','KVROCKS_PORT':'6379','REGISTER_ENABLED':'0'})
+              'NATS_PORT':'4222','KVROCKS_PORT':'6379','REGISTER_ENABLED':'1' if owner_fixture else '0'})
     for role,(src,dst) in mounts.items():
         s[role]['volumes']=[f'{src}:{dst}:ro']
     return {'name':name,'services':s,
@@ -270,9 +270,11 @@ def build(name, pins, file):
 
 
 def main():
+    owner_fixture=os.getenv('RAGFLOW_TEST_NATIVE_OWNER')=='1'
+    expected_event='pull_request' if owner_fixture else 'workflow_dispatch'
     if not (os.getenv('GITHUB_ACTIONS')=='true' and os.getenv('RUNNER_ENVIRONMENT')=='github-hosted'
             and os.getenv('RUNNER_OS')=='Linux' and os.getenv('RUNNER_ARCH')=='ARM64'
-            and os.getenv('GITHUB_EVENT_NAME')=='workflow_dispatch'):
+            and os.getenv('GITHUB_EVENT_NAME')==expected_event):
         raise Hold('explicit GitHub-hosted Linux ARM64 synthetic dispatch required')
     event=json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())
     if event['repository']['private'] is not False:
@@ -290,11 +292,11 @@ def main():
         config=td/'docker-cli'
         config.mkdir(mode=0o700)
         sterile={'HOME':str(td),'DOCKER_CONFIG':str(config),'PATH':'/usr/local/bin:/usr/bin:/bin'}
-        def docker(stage, *args, limit=25):
+        def docker(stage, *args, limit=25, stdin=None):
             try:
                 return subprocess.run(['docker','--host','unix:///var/run/docker.sock',*args],
                      cwd=td,env=sterile,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
-                     timeout=limit,check=True).stdout
+                     timeout=limit,check=True,input=stdin).stdout
             except (subprocess.SubprocessError,OSError):
                 raise Hold(f'{stage}: Docker operation failed or timed out') from None
         docker_version=int(docker('host tooling','version','-f','{{.Server.Version}}').split(b'.')[0])
@@ -321,7 +323,7 @@ def main():
         print('Public pins verified and ARM64 resources admitted.',flush=True)
         name='ragflow-arm-empty-'+secrets.token_hex(12)
         network=name+'_internal'
-        spec,mounts=build(name,pins,file)
+        spec,mounts=build(name,pins,file,owner_fixture=owner_fixture)
         cf=file('compose.json',json.dumps(spec))
         ef=file('compose-empty.env','')
         cli=('compose','--project-directory',str(td),'--env-file',ef,'-f',cf,'-p',name)
@@ -450,6 +452,15 @@ def main():
                 raise Hold('native healthz: expected all five OK within 240 seconds; '
                            'nginx localhost:80: '+summary+'; native localhost:9380: '
                            +backend_summary+'; native roles: '+report_states()+'; native stages: '+stage_summary())
+            if owner_fixture:
+                from owner_trial import run,FixtureHeld
+                try:
+                    run(docker=docker,owned=owned,by_role=by_role,network=network,
+                        fixture_name=name,temp=td,file=file,sterile=sterile,netinfo=netinfo)
+                except FixtureHeld as e:
+                    raise Hold(str(e)) from None
+                except Exception:
+                    raise Hold('synthetic official owner stage held: bounded private response or verification error') from None
         finally:
             actual=members()
             if not all(owned(i) for i in actual) or (network in nets() and netinfo()['Labels'].get(OWNER)!=name):

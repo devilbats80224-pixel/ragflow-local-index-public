@@ -30,6 +30,15 @@ class EmptyNative(unittest.TestCase):
         self.assertFalse(arm.health_summary(json.dumps(ok).encode()+b'\n503')[0])
         self.assertFalse(arm.health_summary(b'garbage')[0])
 
+    def test_registration_enabled_only_for_explicit_isolated_fixture(self):
+        pins=json.loads((arm.HERE/'pins.json').read_text())
+        default,_=arm.build('fixture',pins,lambda n,b:'/scratch/'+n)
+        auth,_=arm.build('fixture',pins,lambda n,b:'/scratch/'+n,owner_fixture=True)
+        self.assertEqual(default['services']['ragflow-cpu']['environment']['REGISTER_ENABLED'],'0')
+        self.assertEqual(auth['services']['ragflow-cpu']['environment']['REGISTER_ENABLED'],'1')
+        self.assertNotIn('ports',auth['services']['ragflow-cpu'])
+        self.assertTrue(auth['networks']['fixture']['internal'])
+
     def test_public_pins_and_empty_build(self):
         pins=json.loads((arm.HERE/'pins.json').read_text())
         files={}

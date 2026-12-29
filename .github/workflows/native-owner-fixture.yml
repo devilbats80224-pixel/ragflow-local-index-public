@@ -1,0 +1,29 @@
+name: Native isolated owner cold startup
+on:
+  pull_request:
+    paths:
+      - 'ragbridge/native_owner_supervisor.py'
+      - 'ci/arm_native/**'
+      - '.github/workflows/native-owner-fixture.yml'
+permissions:
+  contents: read
+jobs:
+  native-owner-fixture:
+    name: Native synthetic owner authentication and recovery
+    if: github.event_name == 'pull_request' && !github.event.repository.private
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    env:
+      RAGFLOW_TEST_NATIVE_OWNER: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Isolated stock official authentication and original readback
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 -B ci/arm_native/run.py 2>&1 | tee "$RUNNER_TEMP/native-owner-fixture.log" || {
+            printf '### Isolated original owner test failed\nExpected: stock health, official synthetic login and test credential, exact original bytes, unique read-only owner and rollback.\nActual: the first closed stage in the sanitized log above. No production data.\n' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }

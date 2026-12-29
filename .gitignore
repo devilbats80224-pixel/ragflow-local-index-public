@@ -41,3 +41,7 @@
 !/tests/test_restart_registration_review.py
 
 !/tests/test_restart_owner_attachment.py
+
+!/tests/test_native_owner_supervisor.py
+!/ci/arm_native/owner_trial.py
+!/.github/workflows/native-owner-fixture.yml
