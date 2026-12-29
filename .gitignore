@@ -97,3 +97,6 @@
 !/tests/test_original_registered_history.py
 
 !/ragbridge/original_history_catalog.py
+
+!/ragbridge/curated_rehearsal_provider.py
+!/tests/test_curated_rehearsal_provider.py
