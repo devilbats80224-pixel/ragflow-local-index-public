@@ -57,3 +57,17 @@ while True: signal.pause()
                     if child.poll() is None:child.send_signal(signal.SIGTERM);child.wait(timeout=10)
                     if child.stdout is not None:child.stdout.close()
                 self.assertFalse(path.exists())
+
+    def test_exact_app_worker_requires_one_fixed_path_hash_and_signature(self):
+        from unittest.mock import patch
+        root=Path('/Library/Frameworks/Python.framework/Versions/3.12')
+        app=root/'Resources/Python.app/Contents/MacOS/Python'
+        launcher=root/'bin/python3.12'
+        pin={'schema':1,'framework':'3.12','sha256':'a'*64}
+        with patch.object(m,'verified_python_app_sha',return_value='a'*64):
+            self.assertTrue(m.exact_worker_executable(app,launcher,pin))
+            with self.assertRaises(ValueError):m.exact_worker_executable(root/'unrelated/Python',launcher,pin)
+            with self.assertRaises(ValueError):m.exact_worker_executable(app,launcher,pin|{'sha256':'b'*64})
+            with self.assertRaises(ValueError):m.exact_worker_executable(app,launcher,pin|{'framework':'3.13'})
+        with patch.object(m,'verified_python_app_sha',side_effect=ValueError):
+            with self.assertRaises(ValueError):m.exact_worker_executable(app,launcher,pin)

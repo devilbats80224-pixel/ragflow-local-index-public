@@ -20,6 +20,37 @@ def sha(raw):return hashlib.sha256(raw).hexdigest()
 def stable(value):return json.dumps(value,sort_keys=True,separators=(',',':')).encode()
 
 
+PYTHON_FRAMEWORK=Path('/Library/Frameworks/Python.framework/Versions/3.12')
+PYTHON_APP=PYTHON_FRAMEWORK/'Resources/Python.app/Contents/MacOS/Python'
+PYTHON_LAUNCHER=PYTHON_FRAMEWORK/'bin/python3.12'
+PYTHON_APP_REQUIREMENT='identifier "org.python.python" and anchor apple generic and certificate leaf[subject.OU] = "BMM5U3QVKW" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+
+
+def verified_python_app_sha(path):
+    """One signed official framework app executable, not arbitrary Python."""
+    need(path==PYTHON_APP and path.resolve()==path)
+    def pin(s):
+        need(stat.S_ISREG(s.st_mode) and s.st_uid==0 and s.st_gid==80 and stat.S_IMODE(s.st_mode)==0o775)
+        return (s.st_dev,s.st_ino,s.st_uid,s.st_gid,s.st_mode,s.st_size,s.st_mtime_ns)
+    before=pin(path.lstat())
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    with os.fdopen(fd,'rb') as f:
+        need(pin(os.fstat(f.fileno()))==before)
+        value=hashlib.file_digest(f,'sha256').hexdigest()
+        need(pin(os.fstat(f.fileno()))==before)
+    subprocess.run(['/usr/bin/codesign','--verify','--strict','-R='+PYTHON_APP_REQUIREMENT,str(path)],check=True,timeout=10,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env={})
+    need(pin(path.lstat())==before)
+    return value
+
+
+def exact_worker_executable(actual,launcher,app_pin):
+    need(launcher==PYTHON_LAUNCHER and type(app_pin) is dict and set(app_pin)=={'schema','framework','sha256'} and app_pin['schema']==1 and app_pin['framework']=='3.12' and re.fullmatch('[0-9a-f]{64}',app_pin['sha256']))
+    # Existing exact launcher remains allowed; no other path is accepted.
+    if actual==launcher:return True
+    need(actual==PYTHON_APP and verified_python_app_sha(actual)==app_pin['sha256'])
+    return True
+
+
 def controlled_handoff(preflight,stop,inactive,activate,verify,*,clock=time.monotonic):
     """No operation before preflight, one exact stop, no retry or false rollback."""
     proof=preflight();need(proof is not None and proof is not False)
@@ -51,8 +82,8 @@ def observe_cohort(plan):
 
 
 class ActiveStandby:
-    def __init__(self,path,digest,coordinator_sha):
-        need(sys.platform=='darwin' and re.fullmatch('[0-9a-f]{64}',digest) and re.fullmatch('[0-9a-f]{64}',coordinator_sha))
+    def __init__(self,path,digest,coordinator_sha,app_pin_sha):
+        need(sys.platform=='darwin' and re.fullmatch('[0-9a-f]{64}',digest) and re.fullmatch('[0-9a-f]{64}',coordinator_sha) and re.fullmatch('[0-9a-f]{64}',app_pin_sha))
         self.path=Path(path);self.digest=digest;self.bundle=self.path.parent
         root=Path.home()/'MemoryHub/Obsidian/Qwen-RAGFlow-Pilot/recovery'
         need(self.path==self.bundle/'plan.json' and self.bundle.parent==root and self.bundle.name.startswith('normal-reader-maintenance-standby-') and self.bundle.resolve()==self.bundle)
@@ -61,6 +92,7 @@ class ActiveStandby:
         self.plan=json.loads(self.path.read_bytes());need(sha(self.path.read_bytes())==digest and self.plan['scope']=='existing_read_only' and self.plan['writer_enabled'] is False and self.plan['label']==LABEL)
         self.installer=self.bundle/'install_same_reader.py';need(sha(self.installer.read_bytes())==self.plan['installer_sha256'])
         self.i=runpy.run_path(str(self.installer),run_name='_approved_readonly_installer_definitions');need(self.i['read'](self.path)==self.path.read_bytes())
+        self.app_pin_sha=app_pin_sha;app_raw=self.i['read'](self.bundle/'python-app-identity.json');need(sha(app_raw)==app_pin_sha);self.app_pin=json.loads(app_raw);need(exact_worker_executable(PYTHON_APP,PYTHON_LAUNCHER,self.app_pin))
         sys.path.insert(0,str(self.bundle))
         self.desc=Path.home()/'Library/LaunchAgents'/f'{LABEL}.plist';self.socket=Path.home()/'.local-ragflow-reader-v1/g254-reader.sock';self.target=f'gui/{os.getuid()}/{LABEL}'
         self.base=Path(self.plan['registered_base']);self.python=self.plan['python'];need(Path(sys.executable).resolve()==Path(self.python).resolve())
@@ -92,14 +124,14 @@ class ActiveStandby:
         need(native['writer_enabled'] is False and native['stock_originals']==22 and native['physical_originals']==self.plan['physical_count'] and native['native_citations']==2)
         s=self.socket.lstat();peer=[s.st_dev,s.st_ino,native['pid']];need(stat.S_ISSOCK(s.st_mode) and s.st_uid==os.getuid() and peer[:2]==native['socket'] and peer==self.plan['registered_previous_peer'])
         helper,worker=native['helper_pid'],native['pid'];need(type(helper) is int and type(worker) is int and helper>1 and worker>1 and helper!=worker)
-        need(registered_pid(self.registered(),str(self.desc),helper) and parent_executable(helper)==a[0] and Path(parent_executable(worker)).resolve()==Path(self.python).resolve())
+        need(registered_pid(self.registered(),str(self.desc),helper) and parent_executable(helper)==a[0] and exact_worker_executable(Path(parent_executable(worker)).resolve(),Path(self.python).resolve(),self.app_pin))
         ppid=subprocess.check_output(['/bin/ps','-p',str(worker),'-o','ppid='],timeout=4,text=True).strip();need(ppid==str(helper))
         oldfiles={k:self.reg_read(self.base/n) for k,n in self.names.items()};need(self.change_peer(oldfiles,peer,*peer)==oldfiles)
         return {'worker':worker,'helper':helper,'peer':peer,'native_sha':sha(raw),'prior_plan':a[2]}
 
     def preview(self):
         self.static();proof=self.active_snapshot();need(observe_cohort(self.plan)==self.plan['cohort_before'])
-        return sha(stable({'plan':self.digest,'candidate_descriptor':self.candidate_sha,'active':proof,'coordinator':self.coordinator_sha,'window_seconds':MAX_WINDOW}))
+        return sha(stable({'plan':self.digest,'candidate_descriptor':self.candidate_sha,'active':proof,'coordinator':self.coordinator_sha,'python_app_pin':self.app_pin_sha,'window_seconds':MAX_WINDOW}))
 
     def stopped(self,prior,deadline):
         from ragbridge.native_owner_supervisor import same_label_lease,directory_identity
@@ -136,7 +168,7 @@ class ActiveStandby:
         currentfiles={k:self.reg_read(self.base/n) for k,n in self.names.items()};need(self.change_peer(currentfiles,peer,*peer)==currentfiles)
         observed=observe_cohort(self.plan);before=self.plan['cohort_before'];need(all(observed[k]==before[k] for k in before if k!='relay') and observed['relay']==before['relay']|{'instance':ready['relay']} and observed['relay']['instance']!=before['relay']['instance'])
         # This is evidence of the actual read-only rehearsal, never write authority.
-        self._rehearsal={'plan':self.digest,'coordinator':self.coordinator_sha,'native_receipt_sha':sha(r),'install_commit_sha':sha(commit_raw),'descriptor_sha':self.candidate_sha,'descriptor_pin':commit['candidate_pin'],'registered_sha':sha(stable({k:records[k]['after'] for k in self.names})),'peer':peer,'helper_pid':ready['helper_pid'],'cohort_sha':sha(stable(observed)),'archive_sha':sha(stable(self.plan['retained'])),'journal_sha':self.plan['journal_sha256'],'stock_originals':22,'physical_originals':self.plan['physical_count'],'native_citations':2,'writer_enabled':False,'six_roles_unchanged':True,'same_relay_id':True,'observed_at':int(time.time())}
+        self._rehearsal={'plan':self.digest,'coordinator':self.coordinator_sha,'python_app_pin':self.app_pin_sha,'native_receipt_sha':sha(r),'install_commit_sha':sha(commit_raw),'descriptor_sha':self.candidate_sha,'descriptor_pin':commit['candidate_pin'],'registered_sha':sha(stable({k:records[k]['after'] for k in self.names})),'peer':peer,'helper_pid':ready['helper_pid'],'cohort_sha':sha(stable(observed)),'archive_sha':sha(stable(self.plan['retained'])),'journal_sha':self.plan['journal_sha256'],'stock_originals':22,'physical_originals':self.plan['physical_count'],'native_citations':2,'writer_enabled':False,'six_roles_unchanged':True,'same_relay_id':True,'observed_at':int(time.time())}
         return True
 
     def handoff(self,approval_fingerprint):
@@ -165,12 +197,12 @@ class ActiveStandby:
 
 
 def main(argv):
-    need(len(argv) in (4,5) and argv[0] in ('--preview-active','--handoff-active'))
-    mode,path,digest,coordinator=argv[:4];x=ActiveStandby(path,digest,coordinator)
+    need(len(argv) in (5,6) and argv[0] in ('--preview-active','--handoff-active'))
+    mode,path,digest,coordinator,app_pin=argv[:5];x=ActiveStandby(path,digest,coordinator,app_pin)
     if mode=='--preview-active':
-        need(len(argv)==4);print(json.dumps({'status':'active_readonly_preview_only','fingerprint':x.preview(),'candidate_descriptor_sha256':x.candidate_sha,'max_attempt_seconds':MAX_WINDOW,'writer_enabled':False}));return
-    need(len(argv)==5 and re.fullmatch('[0-9a-f]{64}',argv[4]))
-    need(x.handoff(argv[4]));print('Same-label standby native readonly restored; six roles unchanged; exact current registered peer.')
+        need(len(argv)==5);print(json.dumps({'status':'active_readonly_preview_only','fingerprint':x.preview(),'candidate_descriptor_sha256':x.candidate_sha,'max_attempt_seconds':MAX_WINDOW,'writer_enabled':False}));return
+    need(len(argv)==6 and re.fullmatch('[0-9a-f]{64}',argv[5]))
+    need(x.handoff(argv[5]));print('Same-label standby native readonly restored; six roles unchanged; exact current registered peer.')
 
 if __name__=='__main__':
     try:main(sys.argv[1:])
