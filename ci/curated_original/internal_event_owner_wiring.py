@@ -89,6 +89,13 @@ class ExistingOwnerWiring:
         need(state in ('verified_readonly','verified_readonly_pending','held_readonly') and self.cold_held==(state=='held_readonly'))
         return {'state':state,'physical':stats['physical_count'],'held':self.cold_held,'active_graph_sha':h(pack(self.current_graph())),'stats':stats}
 
+    def run_on_demand(self,request,*,cancelled,registered_ready,resource_guard,approved,claim,max_seconds):
+        """Dedicated explicit operation; no current provider, install or timer."""
+        if self.cold_held or (self.migration_gate is not None and not self.migration_checked):
+            return {'status':'hold_on_demand_cold_history','native_writes':0}
+        def ready():return self.owner_live() is True and registered_ready() is True
+        return self.scheduler.run_on_demand_owner(request,cancelled=cancelled,ready=ready,resource_guard=resource_guard,approved=approved,claim=claim,max_seconds=max_seconds)
+
     def run_existing(self,cancelled,registered_ready,resource_guard):
         # Actual scheduler is called only inside existing owner process after
         # ordinary registered route and bounded model/resource attestation.

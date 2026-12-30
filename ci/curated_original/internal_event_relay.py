@@ -17,7 +17,7 @@ class SameRelayEventExecutor:
         b='bound'+secrets.token_hex(24)
         payload=(f'--{b}\r\nContent-Disposition: form-data; name="file"; filename="{event.native_name}"\r\nContent-Type: text/markdown\r\n\r\n'.encode()+raw+f'\r\n--{b}--\r\n'.encode())
         return base64.b64encode(payload).decode(),'multipart/form-data; boundary='+b
-    def dispatch(self,event,permit,journal,*,observe,verify_authority,verify_upload=None,question=None,min_budget):
+    def dispatch(self,event,permit,journal,*,observe,verify_authority,verify_upload=None,question=None,min_budget,operation_current=None):
         need(type(event) is Event and type(permit) is Permit and type(journal) is EventJournal and journal.event==event)
         raw=self.source(event.path);need(type(raw) is bytes and h(raw)==event.new_sha)
         m=self.mounted;g=m.gate
@@ -49,7 +49,7 @@ class SameRelayEventExecutor:
                             # gate and exact queue ownership; no native send if late.
                             need(self.clock()+min_budget<=p.expires and valid())
                             need(self.boundary.check(p.operation,path,'POST',body,mime,docs,valid))
-                            valid.before_dispatch=lambda:final_subprocess_guard(p,journal,marker=marker,verify_live=valid,now=self.clock,min_budget=min_budget)
+                            valid.before_dispatch=lambda:final_subprocess_guard(p,journal,marker=marker,verify_live=valid,verify_operation_current=operation_current,now=self.clock,min_budget=min_budget)
                             answer=self.stock(p.operation,path,'POST',body,mime,docs,True,valid)
                             need(answer.returncode==0 and type(answer.stdout) is bytes)
                             if p.operation=='parse':

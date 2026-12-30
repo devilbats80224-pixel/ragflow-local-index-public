@@ -476,6 +476,10 @@ class StepCoordinator:
             return hold
         finally:self._lock.release()
 
+    def safe_completed_state(self):
+        """Read-only terminal check; unresolved/quarantined operations are not success."""
+        with self._state:return not self._held and not self._quarantined_paths and not self._lock.locked()
+
     def held_for(self,event):
         with self._state:return type(event) is Event and self._held and self._held_event==event.key
     def reconcile_completed(self,event,journal,*,observe,native_proof,verify_native,reconcile_readonly,verify_complete):
@@ -714,7 +718,7 @@ def send_boundary(permit,journal,*,observe,now,min_budget,send,verify_authority,
     if not permit.valid(journal.event,obs,t):return not_sent('binding_changed',margin,marker)
     return send(permit,marker)
 
-def final_subprocess_guard(permit,journal,*,marker,verify_live,now,min_budget):
+def final_subprocess_guard(permit,journal,*,marker,verify_live,now,min_budget,verify_operation_current=None):
     """Call from pinned transport after its host/argv check and immediately before api.run.
     Exclusive actual-dispatch ancestry. A late guard writes NOT_SENT and never dispatches.
     """
@@ -727,15 +731,18 @@ def final_subprocess_guard(permit,journal,*,marker,verify_live,now,min_budget):
     durable_min=sent['value']['minimum_budget']
     if not type(durable_min) is int or not 1<=durable_min<=300:return False
     live=verify_live() is True
+    operation_live=verify_operation_current is None or verify_operation_current() is True
     t=now();remaining=permit.expires-t
     def held(reason,remaining,dispatch=None):
         journal.record(key+'_not_sent',{'intent_sha':intent['sha'],'dispatch_claim':sent['value']['dispatch_claim'],'send_intent_sha':marker,'native_dispatch_sha':dispatch,'remaining':remaining,'reason':reason,'native_send_invoked':False})
         return False
     if min_budget<durable_min:return held('budget_binding_changed',remaining)
-    if not live:return held('binding_changed',remaining)
+    if not live or not operation_live:return held('binding_changed',remaining)
     if remaining<min_budget:return held('insufficient_budget',remaining)
     actual=journal.record(key+'_native_dispatch',{'intent_sha':intent['sha'],'send_intent_sha':marker,'permit_sha':consumed['sha'],'minimum_budget':min_budget})
+    operation_live=verify_operation_current is None or verify_operation_current() is True
     t=now();remaining=permit.expires-t
+    if not operation_live:return held('binding_changed',remaining,actual)
     if remaining<min_budget:return held('insufficient_budget',remaining,actual)
     return True
 
