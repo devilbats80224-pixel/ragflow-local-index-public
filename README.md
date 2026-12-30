@@ -219,3 +219,38 @@ no credential lookup, launch or registration function; the real trusted
 supervisor must provide the authorized existing capability and prove actual
 candidate and stock identity. Synthetic test sessions are not production
 authority. Successful review does not publish, activate or grant writes.
+
+### Explicit daily on-demand append (code-only)
+
+This independent execution mode is not the former 600-second automatic
+schedule and has no timer, launch command, native credential resolver,
+registration, or grant of its own. A reviewed controller must independently
+read the successful canonical update receipt, obtain the complete exact
+current digest manifest for the existing 22 source paths, and prepare
+`CuratedScheduler.plan_on_demand(..., max_seconds=...)`. The immutable plan
+binds the receipt, manifest, same dataset/standing policy, current generation,
+active graph, retained archive and admission time limit. Missing or changed
+sources refuse; a zero delta is not inferred from a missing manifest.
+
+Only the existing live owner wiring with independently current native and
+registered readiness may call `run_on_demand` with a **separate, exact
+on-demand approval and durable exclusive owner claim**. The existing automatic
+scope is not that approval. The native authenticator and provider are unchanged:
+this source-only interface does not install, authenticate, start containers,
+or assume previous approval is still live. A future controller must provide
+the independently verified new scope before enabling this route.
+
+The one-shot runner uses the same event scheduler, per-item authority, durable
+exclusive journal, native verification and ordinary-reader priority; it
+checks the sealed manifest in the actual tick and checks the additional
+one-time authorization before native permit/dispatch and promotion. It has a
+bounded admission deadline; it does not cancel an already dispatched native
+transaction or resend ambiguous work. It stops at explicit hold, cancellation,
+or verified completion, not an idle 600-second loop. Existing historical
+ambiguous paths remain held; separately approved historical repair or retry
+is never implicitly enabled. On a fully current graph, final native archive
+and citation readback is independently checked, including preservation of
+every initially retained original. Existing source versions may be reused
+without writing; a new verified version uses the original append-only
+journal. An interrupted run must use the actual retained journal and fresh
+owner-bound scope; it cannot infer permission to repeat a prior native send.

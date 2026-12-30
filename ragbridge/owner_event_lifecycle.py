@@ -476,6 +476,10 @@ class StepCoordinator:
             return hold
         finally:self._lock.release()
 
+    def safe_completed_state(self):
+        """Read-only terminal check; unresolved/quarantined operations are not success."""
+        with self._state:return not self._held and not self._quarantined_paths and not self._lock.locked()
+
     def held_for(self,event):
         with self._state:return type(event) is Event and self._held and self._held_event==event.key
     def reconcile_completed(self,event,journal,*,observe,native_proof,verify_native,reconcile_readonly,verify_complete):

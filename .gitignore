@@ -103,3 +103,5 @@
 
 !/ragbridge/curated_rehearsal_provider.py
 !/tests/test_curated_rehearsal_provider.py
+
+!/tests/test_on_demand_curated.py

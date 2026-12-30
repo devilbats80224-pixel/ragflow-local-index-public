@@ -1,10 +1,29 @@
 """Inert same-process curated ten-minute scheduler and per-event causal step.
 No auto-start, no default standing authority, no new listener, credentials, or service."""
-import time
-from ragbridge.owner_event_lifecycle import Event,EventJournal,StepCoordinator,Decision,Authorization,decide
-from internal_event_native_boundary import schedule_snapshot,need
+import time,threading
+from dataclasses import dataclass
+from ragbridge.owner_event_lifecycle import Event,EventJournal,StepCoordinator,Decision,Authorization,decide,curated_diff
+from internal_event_native_boundary import schedule_snapshot,need,h,pack,HEX
 from internal_event_catalog import EventCatalog
 from internal_event_relay import SameRelayEventExecutor
+@dataclass(frozen=True)
+class OnDemandPlan:
+    """Inert immutable request; not a capability or deployment mechanism."""
+    scope:str
+    dataset:str
+    standing_authority:str
+    owner_identity:str
+    principal_sha:str
+    canonical_receipt_sha:str
+    predecessor_graph_sha:str
+    predecessor_generation:str
+    retained_archive_sha:str
+    max_seconds:int
+    digests:tuple
+    @property
+    def digest(self):
+        return h(pack({'scope':self.scope,'dataset':self.dataset,'standing_authority':self.standing_authority,'owner_identity':self.owner_identity,'principal_sha':self.principal_sha,'canonical_receipt_sha':self.canonical_receipt_sha,'predecessor_graph_sha':self.predecessor_graph_sha,'predecessor_generation':self.predecessor_generation,'retained_archive_sha':self.retained_archive_sha,'max_seconds':self.max_seconds,'digests':dict(self.digests)}))
+
 class CuratedScheduler:
     def __init__(self,*,dataset,curated,catalog,executor,coordinator,read_digests,standing_authority,read_authority,historic_attempts,journal_for,observe,authorize,verify_authority,verify_upload,read_native_proof,native_citations,archive_proof,record_status,question,publish_active,reuse_proof=None,reconciled=frozenset(),pending_event=None,clock=time.time,interval=600,failed_retry=None,terminal_quarantine=None,adopt_quarantine=None,not_sent_recovery=None,postcommit_observe=None,terminal_repair=None,repair_publish=None):
         need(type(catalog) is EventCatalog and type(executor) is SameRelayEventExecutor and type(coordinator) is StepCoordinator and catalog.dataset==dataset and type(curated) is frozenset and set(catalog.graph())==curated and interval==600)
@@ -12,6 +31,7 @@ class CuratedScheduler:
         need(postcommit_observe is None or callable(postcommit_observe));self.postcommit_observe=postcommit_observe
         need(terminal_repair is None or callable(repair_publish));self.terminal_repair=terminal_repair;self.repair_publish=repair_publish
         self.dataset=dataset;self.curated=curated;self.catalog=catalog;self.executor=executor;self.coordinator=coordinator;self.read_digests=read_digests;self.authority=standing_authority;self.read_authority=read_authority;self.historic=set(historic_attempts);need(type(reconciled) is frozenset and reconciled<=frozenset(self.historic));self.reconciled=reconciled;self.journal_for=journal_for;self.observe=observe;self.authorize=authorize;self.verify_authority=verify_authority;self.verify_upload=verify_upload;self.native_proof=read_native_proof;self.citations=native_citations;self.archive=archive_proof;self.status=record_status;self.question=question;self.publish_active=publish_active;self.reuse_proof=reuse_proof;self.clock=clock;self.next_at=None;need(pending_event is None or type(pending_event) is Event);self.pending_event=pending_event;self.failed_retry=failed_retry;self.terminal_quarantine=terminal_quarantine;self.adopt_quarantine=adopt_quarantine;self.quarantine_receipt=None;need(terminal_quarantine is None or callable(adopt_quarantine));self.not_sent_recovery=not_sent_recovery;need(not_sent_recovery is None or terminal_quarantine is not None and not_sent_recovery.event.path!=terminal_quarantine.event.path)
+        self._exclusive_run=threading.Lock()
     def _terminal_repair_tick(self):
         from ragbridge.owner_terminal_repair import issue_repair,record_repair_failed,repair_failed_receipt
         repair=self.terminal_repair;e=repair.event;j=repair.journal
@@ -58,11 +78,14 @@ class CuratedScheduler:
         elif status=='await_native_parse':self.next_at=self.clock()+10
         elif status=='native_operation_completed_readback_pending':self.next_at=self.clock()
         self.status(out);return out
-    def tick(self):
+    def tick(self,*,sealed_digests=None,operation_current=None):
         now=self.clock()
         if self.next_at is not None and now<self.next_at:return {'status':'not_due'}
         self.next_at=now+600
         graph=self.catalog.graph();digests=self.read_digests(self.curated)
+        if sealed_digests is not None and (type(digests) is not dict or digests!=sealed_digests):
+            out={'status':'hold_on_demand_source_changed','native_writes':0,'no_retry':True};self.status(out);return out
+        if operation_current is not None and operation_current() is not True:return {'status':'hold_on_demand_authority','native_writes':0,'no_retry':True}
         held={x for x in self.historic if x not in self.catalog.versions};released=self.reconciled&frozenset(held)
         # A terminal failure can only be isolated after the exact already-
         # consumed retry chain and independent native/active graph proof.
@@ -137,11 +160,11 @@ class CuratedScheduler:
                 # Exact completed readback only; this callback cannot call executor.dispatch.
                 if j.maybe('parse_retry_issued') is not None:
                     retry=self.failed_retry;need(retry is not None and retry.event==e)
-                    result=self.coordinator.reconcile_failed_retry_completed(e,j,observe=lambda:self.observe(e),record_retry_completion=retry.record_completion,verify_retry=retry.verify_retry,native_proof=self.native_proof,verify_native=lambda event,obs,proof:proof['proof_sha'] if self.native_proof(event,obs)==proof else None,reconcile_readonly=lambda event,obs,proof:self.complete_parsed(event,j,obs,proof),verify_complete=lambda event,result,receipt:self.verify_reconciled(event,j,result) if retry.verify_retry(event,receipt)==receipt['sha'] else None)
+                    result=self.coordinator.reconcile_failed_retry_completed(e,j,observe=lambda:self.observe(e),record_retry_completion=retry.record_completion,verify_retry=retry.verify_retry,native_proof=self.native_proof,verify_native=lambda event,obs,proof:proof['proof_sha'] if self.native_proof(event,obs)==proof else None,reconcile_readonly=lambda event,obs,proof:self.complete_parsed(event,j,obs,proof,operation_current=operation_current),verify_complete=lambda event,result,receipt:self.verify_reconciled(event,j,result,operation_current=operation_current) if retry.verify_retry(event,receipt)==receipt['sha'] else None)
                 else:
-                    result=self.coordinator.reconcile_completed(e,j,observe=lambda:self.observe(e),native_proof=self.native_proof,verify_native=lambda event,obs,proof:proof['proof_sha'] if self.native_proof(event,obs)==proof else None,reconcile_readonly=lambda event,obs,proof:self.complete_parsed(event,j,obs,proof),verify_complete=lambda event,result:self.verify_reconciled(event,j,result))
+                    result=self.coordinator.reconcile_completed(e,j,observe=lambda:self.observe(e),native_proof=self.native_proof,verify_native=lambda event,obs,proof:proof['proof_sha'] if self.native_proof(event,obs)==proof else None,reconcile_readonly=lambda event,obs,proof:self.complete_parsed(event,j,obs,proof,operation_current=operation_current),verify_complete=lambda event,result:self.verify_reconciled(event,j,result,operation_current=operation_current))
             else:
-                result=self.coordinator.item(lambda:self.step(e),event=e,predecessor_graph=graph,disarm=lambda:None,record=self.status,phase=lambda:'event_step')
+                result=self.coordinator.item(lambda:self.step(e,operation_current=operation_current),event=e,predecessor_graph=graph,disarm=lambda:None,record=self.status,phase=lambda:'event_step')
             status=result.get('status')
             if status!='busy_owner_item':
                 if status in ('native_operation_completed_readback_pending','hold_ambiguous') and (self.pending_event is None or self.pending_event==e):self.pending_event=e
@@ -157,17 +180,102 @@ class CuratedScheduler:
         Never starts a service; the existing process supplies cancellation/ready.
         """
         need(callable(ready) and callable(resource_guard) and hasattr(cancelled,'wait'))
-        while not cancelled.is_set():
-            if ready() is not True or resource_guard() is not True:
-                cancelled.wait(10);continue
-            try:self.tick()
-            except (AssertionError,TimeoutError,OSError,ValueError,TypeError,KeyError,RuntimeError):
-                self.status({'status':'hold_scheduler_readback','native_writes':None,'no_retry':True})
-                return
-            delay=max(.1,min(10,(self.next_at or self.clock()+10)-self.clock()))
-            cancelled.wait(delay)
-    def step(self,event):
-        need(type(event) is Event and event.path in self.curated and (event.path not in {p for p,sha in self.historic if (p,sha) not in self.catalog.versions} or (event.path,event.new_sha) in self.reconciled) and self.read_authority(self.curated)==self.authority)
+        if not self._exclusive_run.acquire(blocking=False):return {'status':'busy_owner_item','native_writes':0}
+        try:
+            while not cancelled.is_set():
+                if ready() is not True or resource_guard() is not True:
+                    cancelled.wait(10);continue
+                try:self.tick()
+                except (AssertionError,TimeoutError,OSError,ValueError,TypeError,KeyError,RuntimeError):
+                    self.status({'status':'hold_scheduler_readback','native_writes':None,'no_retry':True})
+                    return
+                delay=max(.1,min(10,(self.next_at or self.clock()+10)-self.clock()))
+                cancelled.wait(delay)
+        finally:self._exclusive_run.release()
+
+    def plan_on_demand(self,digests,canonical_receipt_sha,*,max_seconds):
+        """Bind one post-Obsidian manifest, without granting or consuming authority."""
+        try:
+            if type(canonical_receipt_sha) is not str or not HEX.fullmatch(canonical_receipt_sha) or type(max_seconds) is not int or not 1<=max_seconds<=3600:return None
+            graph=self.catalog.graph();archive=self.catalog.archive;boundary=self.executor.boundary
+            if boundary.dataset!=self.dataset or boundary.curated!=self.curated or boundary.authorization!=self.authority or boundary.stable() is not True:return None
+            if curated_diff(self.dataset,graph,digests,self.curated,generation=self.catalog.generation)['status'] not in ('no_change','changed'):return None
+            if any(archive.get(row['id'])!=row['sha256'] for row in graph.values()):return None
+            if self.read_digests(self.curated)!=digests:return None
+            return OnDemandPlan('existing_curated_22_on_demand_append',self.dataset,self.authority,boundary.identity,h(pack(boundary.principal)),canonical_receipt_sha,self.catalog.digest(),self.catalog.generation,h(pack(archive)),max_seconds,tuple(sorted(digests.items())))
+        except (AssertionError,AttributeError,KeyError,OSError,TypeError,ValueError):return None
+
+    def run_on_demand_owner(self,request,*,cancelled,ready,resource_guard,approved,claim,max_seconds,monotonic=time.monotonic):
+        """One bounded owner operation. Trusted caller must verify daily source
+        receipt and independently authorize/claim this distinct exact request.
+        No timer, launch, credential or provider exists here. Every event still
+        uses tick's current native authority, exclusive writer and journal.
+        """
+        writes=0;remaining=None;physical=None
+        def outcome(status):
+            return {'status':status,'native_writes':writes,'remaining':remaining,'physical':physical,'no_retry':True}
+        if not self._exclusive_run.acquire(blocking=False):return outcome('hold_on_demand_busy')
+        previous_next=self.next_at
+        try:
+            if type(request) is not OnDemandPlan or not callable(ready) or not callable(resource_guard) or not callable(approved) or not callable(claim) or not callable(monotonic) or type(max_seconds) is not int or not 1<=max_seconds<=3600:return outcome('hold_on_demand_scope')
+            sealed=dict(request.digests)
+            if self.plan_on_demand(sealed,request.canonical_receipt_sha,max_seconds=max_seconds)!=request:return outcome('hold_on_demand_stale')
+            original_archive=self.catalog.archive.copy();physical=len(original_archive)
+            remaining=sum(self.catalog.graph()[p]['sha256']!=sha for p,sha in sealed.items());initial=remaining
+            if cancelled.is_set():return outcome('hold_on_demand_cancelled')
+            # Separately authorized historic repair/retry lanes are never an
+            # automatic side effect of the new daily operation.
+            if any(x is not None for x in (self.terminal_repair,self.terminal_quarantine,self.failed_retry,self.not_sent_recovery)):return outcome('hold_on_demand_historical_repair')
+            if approved(request) is not True:return outcome('hold_on_demand_authority')
+            deadline=monotonic()+max_seconds
+            with claim(request) as lease:
+                if lease is None or lease.valid(request) is not True:return outcome('hold_on_demand_claim')
+                self.next_at=None # this explicit operation, not the dormant scheduled timer
+                def owner_current():
+                    b=self.executor.boundary
+                    return b.identity==request.owner_identity and h(pack(b.principal))==request.principal_sha and b.dataset==request.dataset and b.authorization==request.standing_authority and b.curated==self.curated and b.stable() is True
+                def operation_current():
+                    return (not cancelled.is_set() and monotonic()<deadline and lease.valid(request) is True and
+                            owner_current() and self.read_authority(self.curated)==self.authority and self.read_digests(self.curated)==sealed and ready() is True)
+                while True:
+                    if cancelled.is_set():return outcome('hold_on_demand_cancelled')
+                    if monotonic()>=deadline:return outcome('hold_on_demand_deadline')
+                    if lease.valid(request) is not True or not owner_current() or self.read_authority(self.curated)!=self.authority:return outcome('hold_on_demand_authority')
+                    if self.read_digests(self.curated)!=sealed:return outcome('hold_on_demand_source_changed')
+                    if ready() is not True or resource_guard() is not True:
+                        cancelled.wait(max(0,min(1,deadline-monotonic())));continue
+                    result=self.tick(sealed_digests=sealed,operation_current=operation_current);status=result.get('status')
+                    n=result.get('native_writes',0 if status in ('not_due','busy_owner_item') else None);writes=writes+n if type(writes) is int and type(n) is int else None
+                    graph=self.catalog.graph();physical=len(self.catalog.archive)
+                    remaining=sum(graph.get(p,{}).get('sha256')!=sha for p,sha in sealed.items())
+                    if any(self.catalog.archive.get(doc)!=sha for doc,sha in original_archive.items()):return outcome('hold_on_demand_history')
+                    if status=='no_change':
+                        if remaining or self.pending_event is not None or not self.coordinator.safe_completed_state() or self.terminal_quarantine is not None:return outcome('hold_on_demand_incomplete')
+                        # Actual native archive and selected citation proof both
+                        # independently read every exact source under current owner.
+                        proof=self.citations(graph)
+                        if type(proof) is not dict or proof.get('items')!=sealed or proof.get('proof_sha')!=h(pack(sealed)) or self.archive(self.catalog.archive.copy())!=h(pack(self.catalog.archive)):return outcome('hold_on_demand_readback')
+                        if not owner_current() or self.catalog.graph()!=graph or self.read_digests(self.curated)!=sealed or lease.valid(request) is not True or self.read_authority(self.curated)!=self.authority or ready() is not True or not self.coordinator.safe_completed_state():return outcome('hold_on_demand_stale')
+                        return outcome('verified_no_change' if initial==0 else 'verified_on_demand_complete')
+                    # Unknown/held/terminal failures never turn into another send.
+                    # Existing journal manages completed readback and parse polls;
+                    # only known nonterminal progress may continue.
+                    if status not in ('verified_active_event','verified_reused_event','native_operation_completed_readback_pending','await_native_parse','busy_owner_item','not_due'):return outcome(status if type(status) is str and (status.startswith('hold') or status in ('partial_history_hold','held_terminal_path_other_sources_current','verified_inactive_terminal_failure','terminal_repair_failed')) else 'hold_on_demand_unexpected')
+                    if status in ('await_native_parse','busy_owner_item','not_due'):
+                        cancelled.wait(max(0,min(10,deadline-monotonic(), max(.1,(self.next_at or self.clock()+1)-self.clock()))))
+        except (AssertionError,AttributeError,TimeoutError,OSError,ValueError,TypeError,KeyError,RuntimeError):
+            writes=None;return outcome('hold_on_demand_readback')
+        finally:
+            self.next_at=previous_next;self._exclusive_run.release()
+    def step(self,event,*,operation_current=None):
+        current=lambda:operation_current is None or operation_current() is True
+        def authorize(*args):
+            need(current());result=self.authorize(*args);need(current());return result
+        def verify_authority(*args):
+            if not current():return None
+            result=self.verify_authority(*args)
+            return result if current() else None
+        need(current() and type(event) is Event and event.path in self.curated and (event.path not in {p for p,sha in self.historic if (p,sha) not in self.catalog.versions} or (event.path,event.new_sha) in self.reconciled) and self.read_authority(self.curated)==self.authority)
         j=self.journal_for(event);need(type(j) is EventJournal and j.event==event)
         o=self.observe(event);prior=j.prior()
         if self.terminal_quarantine is not None:
@@ -176,11 +284,11 @@ class CuratedScheduler:
         archived=self.catalog.versions.get((event.path,event.new_sha))
         if archived is not None:
             need(prior is None and callable(self.reuse_proof) and o.queue_empty is True)
-            a=self.authorize(event,o,Decision('reuse',archived))
-            need(type(a) is Authorization and a.event_key==event.key and a.identity==o.identity and a.operation=='reuse' and a.native_id==archived and self.verify_authority(event,o,a)==a.authority_sha)
-            proof=self.reuse_proof(event,archived);proposed=self.catalog.graph();proposed[event.path]={'id':archived,'sha256':event.new_sha};citations=self.citations(proposed)
+            a=authorize(event,o,Decision('reuse',archived))
+            need(type(a) is Authorization and a.event_key==event.key and a.identity==o.identity and a.operation=='reuse' and a.native_id==archived and verify_authority(event,o,a)==a.authority_sha)
+            proof=self.reuse_proof(event,archived);proposed=self.catalog.graph();proposed[event.path]={'id':archived,'sha256':event.new_sha};citations=self.citations(proposed);need(current())
             digest=self.catalog.reuse(event,j,native_observation=proof,citations=citations['items'],independent=lambda e,z:self.reuse_proof(e,archived)['proof_sha'],verify_citations=lambda graph,items:self.citations(graph)['proof_sha'],verify_archive=self.archive,authorization_sha=a.authority_sha)
-            need(self.publish_active(self.catalog.graph())==digest)
+            need(current() and self.publish_active(self.catalog.graph())==digest)
             return {'status':'verified_reused_event','graph':digest,'native_writes':0}
         retry=self.failed_retry
         if retry is not None and retry.event==event and prior=='parse_intent':
@@ -216,28 +324,30 @@ class CuratedScheduler:
             need(type(receipt) is dict and receipt['native_id']==d.native_id and receipt['source_sha']==event.new_sha)
             j.attest_upload(o,native_proof_sha=receipt['proof_sha'],independent=lambda e,o,z:self.verify_upload(e,o,z))
         if d.action=='verify_citation':
-            return self.complete_parsed(event,j,o,self.native_proof(event,o))
+            return self.complete_parsed(event,j,o,self.native_proof(event,o),operation_current=operation_current)
         if d.action not in ('upload','parse'):return {'status':'hold_event','native_writes':0}
         # Preflight before mint; exact item lease never shared with another event.
-        p=j.issue(observe=lambda:self.observe(event),authorize=self.authorize,now=lambda:int(self.clock()),max_seconds=180 if d.action=='parse' else 90,verify_upload=self.verify_upload,no_effect=lambda *_:no_effect)
-        o=self.observe(event);j.consume(p,o,int(self.clock()),verify_authority=self.verify_authority,verify_upload=self.verify_upload)
-        result=self.executor.dispatch(event,p,j,observe=lambda:self.observe(event),verify_authority=self.verify_authority,verify_upload=self.verify_upload,question=self.question(event),min_budget=90 if p.operation=='parse' else 60)
+        p=j.issue(observe=lambda:self.observe(event),authorize=authorize,now=lambda:int(self.clock()),max_seconds=180 if d.action=='parse' else 90,verify_upload=self.verify_upload,no_effect=lambda *_:no_effect)
+        o=self.observe(event);j.consume(p,o,int(self.clock()),verify_authority=verify_authority,verify_upload=self.verify_upload)
+        result=self.executor.dispatch(event,p,j,observe=lambda:self.observe(event),verify_authority=verify_authority,verify_upload=self.verify_upload,question=self.question(event),min_budget=90 if p.operation=='parse' else 60)
         if isinstance(result,dict):return result|{'native_writes':0}
         return {'status':'native_operation_completed_readback_pending','operation':p.operation,'native_writes':1}
 
-    def complete_parsed(self,event,j,o,proof):
+    def complete_parsed(self,event,j,o,proof,*,operation_current=None):
+        current=lambda:operation_current is None or operation_current() is True
         # Dedicated read-only result path: no permit issuance, relay gate or dispatch.
-        need(self.read_authority(self.curated)==self.authority and o.queue_empty is True and decide(event,o,prior=j.prior()).action=='verify_citation')
+        need(current() and self.read_authority(self.curated)==self.authority and o.queue_empty is True and decide(event,o,prior=j.prior()).action=='verify_citation')
         doc=o.rows[0][0];need(proof['native_id']==doc and proof['source_sha']==event.new_sha)
         proposed=self.catalog.graph();proposed[event.path]={'id':doc,'sha256':event.new_sha}
-        citations=self.citations(proposed)
+        citations=self.citations(proposed);need(current())
         digest=self.catalog.accept(event,j,native_observation=proof['native_observation'],citations=citations['items'],independent=lambda e,z:self.native_proof(e,o)['native_observation']['proof_sha'],verify_citations=lambda graph,items:self.citations(graph)['proof_sha'],verify_archive=self.archive)
-        need(self.publish_active(self.catalog.graph())==digest)
+        need(current() and self.publish_active(self.catalog.graph())==digest)
         return {'status':'verified_active_event','graph':digest,'native_writes':0}
-    def verify_reconciled(self,event,j,result):
+    def verify_reconciled(self,event,j,result,*,operation_current=None):
+        current=lambda:operation_current is None or operation_current() is True
         # Active graph has moved; verify exact complete/citation and fresh archive,
         # not a now-invalid 'pending row' projection or caller boolean.
-        need(self.read_authority(self.curated)==self.authority and result['native_writes']==0)
+        need(current() and self.read_authority(self.curated)==self.authority and result['native_writes']==0)
         complete=j.read('complete')['value'];graph=self.catalog.graph();candidate=complete['candidate']
         need(candidate['event']==event.key and candidate['next_graph']==result['graph'] and candidate['mode']=='append')
         fresh=None
@@ -258,7 +368,7 @@ class CuratedScheduler:
             need(rebuilt.rebuild([(event,j)],native_verify=lambda e,n:proof['proof_sha'] if e==event and n==native else None,citation_verify=verify_citations,archive_verify=self.archive)==result['graph'] and rebuilt.graph()==complete['graph'])
             # All exact native/archive/citation proof is accepted; coordinator
             # holds the ordinary lock while replacing the in-memory state.
-            self.catalog.__dict__.update(rebuilt.__dict__);graph=self.catalog.graph()
+            need(current());self.catalog.__dict__.update(rebuilt.__dict__);graph=self.catalog.graph()
         need(complete['graph']==graph and self.catalog.digest()==result['graph'] and self.archive(self.catalog.archive.copy())==candidate['archive'])
         if fresh is None:fresh=self.citations(graph,fresh_event=event)['proof_sha']
         need(fresh==candidate['active_citations'])
@@ -266,5 +376,5 @@ class CuratedScheduler:
             need(callable(self.postcommit_observe));o=self.postcommit_observe(event,j)
         else:o=self.observe(event)
         need(o.dataset==event.dataset and o.identity==j.read('parse_retry_permit' if j.maybe('parse_retry_issued') is not None else 'parse_permit')['value']['permit']['identity'] and o.source_sha==event.new_sha and o.old_sha==event.old_sha and o.queue_empty is True and o.rows==())
-        need(self.publish_active(graph)==result['graph'])
+        need(current() and self.publish_active(graph)==result['graph'])
         return result['graph']
