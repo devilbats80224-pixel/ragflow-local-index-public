@@ -255,7 +255,11 @@ class CuratedScheduler:
                         # independently read every exact source under current owner.
                         proof=self.citations(graph)
                         if type(proof) is not dict or proof.get('items')!=sealed or proof.get('proof_sha')!=h(pack(sealed)) or self.archive(self.catalog.archive.copy())!=h(pack(self.catalog.archive)):return outcome('hold_on_demand_readback')
+                        if cancelled.is_set():return outcome('hold_on_demand_cancelled')
+                        if monotonic()>=deadline:return outcome('hold_on_demand_deadline')
                         if not owner_current() or self.catalog.graph()!=graph or self.read_digests(self.curated)!=sealed or lease.valid(request) is not True or self.read_authority(self.curated)!=self.authority or ready() is not True or not self.coordinator.safe_completed_state():return outcome('hold_on_demand_stale')
+                        if cancelled.is_set():return outcome('hold_on_demand_cancelled')
+                        if monotonic()>=deadline:return outcome('hold_on_demand_deadline')
                         return outcome('verified_no_change' if initial==0 else 'verified_on_demand_complete')
                     # Unknown/held/terminal failures never turn into another send.
                     # Existing journal manages completed readback and parse polls;
@@ -329,7 +333,7 @@ class CuratedScheduler:
         # Preflight before mint; exact item lease never shared with another event.
         p=j.issue(observe=lambda:self.observe(event),authorize=authorize,now=lambda:int(self.clock()),max_seconds=180 if d.action=='parse' else 90,verify_upload=self.verify_upload,no_effect=lambda *_:no_effect)
         o=self.observe(event);j.consume(p,o,int(self.clock()),verify_authority=verify_authority,verify_upload=self.verify_upload)
-        result=self.executor.dispatch(event,p,j,observe=lambda:self.observe(event),verify_authority=verify_authority,verify_upload=self.verify_upload,question=self.question(event),min_budget=90 if p.operation=='parse' else 60)
+        result=self.executor.dispatch(event,p,j,observe=lambda:self.observe(event),verify_authority=verify_authority,verify_upload=self.verify_upload,question=self.question(event),min_budget=90 if p.operation=='parse' else 60,operation_current=operation_current)
         if isinstance(result,dict):return result|{'native_writes':0}
         return {'status':'native_operation_completed_readback_pending','operation':p.operation,'native_writes':1}
 

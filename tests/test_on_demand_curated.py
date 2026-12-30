@@ -19,7 +19,7 @@ class OnDemandTests(unittest.TestCase):
         self.catalog=EventCatalog(self.dataset,self.graph)
         self.catalog.archive.update({f'{i:032x}':'e'*64 for i in range(23,53)})
         self.digests={k:v['sha256'] for k,v in self.graph.items()}
-        self.receipt='f'*64;self.cancel=threading.Event();self.native=[];self.status=[];self.claimed=set()
+        self.receipt='f'*64;self.cancel=threading.Event();self.native=[];self.status=[]
         self.archive=lambda rows:h(pack(rows));self.citations=lambda rows:{'items':{p:r['sha256'] for p,r in rows.items()},'proof_sha':h(pack({p:r['sha256'] for p,r in rows.items()}))}
         gate=object();mount=SimpleNamespace(gate=gate,bridge=SimpleNamespace(_gate=gate),relay=SimpleNamespace(stdin=object(),stdout=object()))
         boundary=SameOwnerEventBoundary(dataset=self.dataset,curated=frozenset(self.graph),principal={'dataset':self.dataset,'owner':True,'permission':'me','existing_only':True},identity=self.identity,standing_authority=self.authority,observe_identity=lambda:self.identity,observe_authority=lambda *_:self.authority)
@@ -27,10 +27,13 @@ class OnDemandTests(unittest.TestCase):
         self.s=CuratedScheduler(dataset=self.dataset,curated=frozenset(self.graph),catalog=self.catalog,executor=executor,coordinator=StepCoordinator(),read_digests=lambda _:self.digests.copy(),standing_authority=self.authority,read_authority=lambda _:self.authority,historic_attempts=frozenset(),journal_for=lambda e:EventJournal(self.path,e),observe=lambda e:Observation(self.dataset,self.identity,e.new_sha,e.old_sha,True,()),authorize=lambda *args:self.fail('no fresh native permit'),verify_authority=lambda *args:None,verify_upload=lambda *args:None,read_native_proof=lambda *args:None,native_citations=self.citations,archive_proof=self.archive,record_status=self.status.append,question=lambda _:None,publish_active=lambda _:self.catalog.digest())
     @contextmanager
     def claim(self,plan):
-        if plan in self.claimed:
+        # Synthetic independent durable one-time claim; no production provider.
+        path=self.path/('fixture-claim-'+plan.digest)
+        try:
+            with open(path,'xb') as f:f.write(plan.digest.encode());f.flush();os.fsync(f.fileno())
+        except FileExistsError:
             yield None;return
-        self.claimed.add(plan)
-        yield SimpleNamespace(valid=lambda q:q==plan)
+        yield SimpleNamespace(valid=lambda q:q==plan and path.read_bytes()==plan.digest.encode())
     def plan(self):
         return self.s.plan_on_demand(self.digests,self.receipt,max_seconds=3)
     def execute(self,plan=None,**kw):
@@ -109,6 +112,51 @@ class OnDemandTests(unittest.TestCase):
         self.assertEqual(result['native_writes'],0)
         self.s.executor.boundary.observe_identity=lambda:'0'*64
         self.assertEqual(self.execute(p)['status'],'hold_on_demand_stale')
+    def test_final_readback_cancellation_cannot_claim_verified(self):
+        saved=self.s.citations
+        def cancel_after_citations(graph):
+            proof=saved(graph);self.cancel.set();return proof
+        self.s.citations=cancel_after_citations
+        self.assertEqual(self.execute()['status'],'hold_on_demand_cancelled')
+    def test_actual_relay_executor_forwards_scope_to_pinned_final_guard(self):
+        from ragbridge.owner_event_lifecycle import Event
+        raw=b'fixture only';digest=h(raw);ev=Event(self.dataset,'fixture1.md',f'{1:032x}','d'*64,digest,self.catalog.generation)
+        j=EventJournal(self.path,ev);obs=Observation(self.dataset,self.identity,digest,ev.old_sha,True,())
+        auth=lambda e,o,d:Authorization(e.key,o.identity,d.action,d.native_id,'1'*64)
+        verify=lambda e,o,a:a.authority_sha;live=[True];sent=[]
+        permit=j.issue(observe=lambda:obs,authorize=auth,now=lambda:0,max_seconds=90);j.consume(permit,obs,1,verify_authority=verify)
+        gate=SimpleNamespace(_session=threading.Lock(),_set=lambda _:None)
+        @contextmanager
+        def maintenance(**kw):yield
+        mount=SimpleNamespace(gate=gate,bridge=SimpleNamespace(_gate=gate,maintenance=maintenance),relay=SimpleNamespace(stdin=object(),stdout=object()),_lock=threading.Lock(),_running=False,_query=None,model_pending=lambda:0)
+        def stock(*args):
+            valid=args[-1];live[0]=False
+            if valid.before_dispatch():sent.append('unexpected native subprocess')
+            return SimpleNamespace(returncode=1,stdout=b'')
+        executor=SameRelayEventExecutor(mounted=mount,boundary=self.s.executor.boundary,stock_run=stock,queue_guard=lambda *args:True,scope_factory=lambda *args:None,source_read=lambda _:raw,clock=lambda:2)
+        with self.assertRaises(ValueError):
+            executor.dispatch(ev,permit,j,observe=lambda:obs,verify_authority=verify,min_budget=60,operation_current=lambda:live[0])
+        self.assertEqual(sent,[]);self.assertIsNone(j.maybe('upload_native_dispatch'));self.assertEqual(j.read('upload_not_sent')['value']['native_send_invoked'],False)
+        self.assertFalse(mount._running)
+    def test_final_dispatch_after_scope_revoke_no_native_send(self):
+        from ragbridge.owner_event_lifecycle import Event,send_boundary,final_subprocess_guard
+        for revoke_at in (1,2):
+            with self.subTest(revoke_at=revoke_at):
+                ev=Event(self.dataset,f'fixture{revoke_at}.md',f'{revoke_at:032x}','d'*64,'1'*64,self.catalog.generation)
+                j=EventJournal(self.path,ev);obs=Observation(self.dataset,self.identity,ev.new_sha,ev.old_sha,True,())
+                auth=lambda e,o,d:Authorization(e.key,o.identity,d.action,d.native_id,'1'*64)
+                verify=lambda e,o,a:a.authority_sha
+                permit=j.issue(observe=lambda:obs,authorize=auth,now=lambda:0,max_seconds=90)
+                j.consume(permit,obs,1,verify_authority=verify);checks=[0];sent=[]
+                def scope():checks[0]+=1;return checks[0]<revoke_at
+                def dispatch(p,marker):
+                    ok=final_subprocess_guard(p,j,marker=marker,verify_live=lambda:True,verify_operation_current=scope,now=lambda:2,min_budget=60)
+                    if ok:sent.append('unexpected')
+                    return ok
+                self.assertFalse(send_boundary(permit,j,observe=lambda:obs,now=lambda:2,min_budget=60,send=dispatch,verify_authority=verify))
+                self.assertEqual(sent,[])
+                self.assertEqual(j.read('upload_not_sent')['value']['native_send_invoked'],False)
+                self.assertEqual(j.maybe('upload_native_dispatch') is not None,revoke_at==2)
     def test_cancellation_and_source_drift_stop(self):
         p=self.plan();self.cancel.set();self.assertEqual(self.execute(p)['status'],'hold_on_demand_cancelled')
         self.cancel.clear();self.digests['fixture2.md']='1'*64
